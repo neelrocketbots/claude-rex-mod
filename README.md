@@ -31,6 +31,7 @@ The same view Claude Code gives of a subagent: the task at the top, the subagent
 ```
 Inspect coupon.js
 haiku-5-5
+
 ┃ Count the lines in coupon.js and tell me.
 
 ⏺ I'm counting the lines in coupon.js first.
