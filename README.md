@@ -18,6 +18,11 @@ From a shell:
 claude plugin install <unit> --marketplace neelrocketbots/claude-rex-mod
 ```
 
+The installer then asks two things:
+
+1. Answer `y` to add the marketplace.
+2. Pick a scope for the install.
+
 ## Units
 
 | Unit | What it does | Needs | Options |
@@ -32,8 +37,6 @@ claude plugin install <unit> --marketplace neelrocketbots/claude-rex-mod
 | subagent-cost | Shows what the subagents have cost | | `budget` |
 | subagent-alerts | Tells you when a subagent finishes or fails | | `toast`, `notify`, `sound` |
 | subagent-worktrees | Puts an isolated subagent's worktree under `.worktrees` | Git | `folder` |
-
-![The subagent list](docs/images/list.png)
 
 ## subagent-list
 
@@ -53,7 +56,7 @@ panes-iterm has not been run against a real iTerm2 yet. It is tested against a f
 
 Option `keep`: `failed` (the default) keeps the pane of a failed or stopped subagent, `all` keeps every pane, `none` keeps none.
 
-Run `/subagent-log` to list the kept panes and their logs. Run `/subagent-log clear` to close them and remove the logs.
+Run `/subagent-log` to list the kept panes and their logs. Run `/subagent-log clear` to close them and remove the logs. A pane is closed only by the terminal that made it (the same Rex server, tmux server or iTerm2 session); for any other, the logs are removed and the answer says `<title>: pane left open, close it by hand`.
 
 ## pane-talk
 
@@ -66,6 +69,8 @@ Type a line in a subagent pane and it reaches that subagent as a message. If the
 
 A spawn that names a model, and a fork, are left alone.
 
+A spawn that names no model also covers agent types whose own definition sets a model: the default replaces it. To keep the model of such a type, list the type as `"inherit"` in `byType`, for example `{"my-reviewer":"inherit"}`.
+
 ## subagent-cost
 
 Shows the cost of this session's subagents in the status line. Run `/subagent-cost` for a table.
@@ -75,8 +80,8 @@ Option `budget`: a number of US dollars. When the subagents cost more, you get o
 ## subagent-alerts
 
 - `toast`: show a toast when a subagent reports. On by default.
-- `notify`: `failed` (the default), `all` or `off`. Which reports raise a desktop notification.
-- `sound`: `off` (the default), `Glass`, `Ping` or `Basso`.
+- `notify`: `failed` (the default), `all` or `off`. `failed` raises a notification for each failure and "All subagents finished" when a batch ends. `all` raises one for every report (the last of a batch as "All subagents finished"). `off` raises no notification and no sound at all.
+- `sound`: `off` (the default), `Glass`, `Ping` or `Basso`. It plays only together with a notification.
 
 Sound is macOS-only. It plays a system sound with `afplay`.
 
@@ -85,6 +90,8 @@ Sound is macOS-only. It plays a system sound with `afplay`.
 Puts the Git worktree of an isolated subagent under the repository's `.worktrees` folder, on an `agent/<name>` branch. It only answers for and removes copies it made itself.
 
 Option `folder`: the folder under the repository root. The default is `.worktrees`.
+
+Add the folder (`.worktrees/` by default) to your repository's ignore file, so Git does not list the worktrees as untracked.
 
 ## Requirements
 
