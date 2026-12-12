@@ -240,7 +240,7 @@ const poll = async ($: EngineInterface) => {
 
 // Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
 // for it. Nothing here calls the terminal.
-const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string }): Promise<{ agent: Pane; title: string } | undefined> => {
+const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; spawnedAt: number }): Promise<{ agent: Pane; title: string } | undefined> => {
   const sys = sysOf($)
   const home = await $.env.get('HOME')
   if (!home || (await $.env.get('SUBAGENT_PANES')) === 'off' || held.has(input.agentId)) return undefined
@@ -271,7 +271,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   const title = oneLine(input.title) || 'subagent'
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n')
   const agent: Pane = {
-    id: input.agentId, terminal, spawnedAt: ++clockSeq, log, inbox, handled: 0,
+    id: input.agentId, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
     root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '',
   }
   held.set(input.agentId, agent)
@@ -365,7 +365,9 @@ export const register: Register = (on, options) => {
   on('agent.spawn', async ($, e, next) => {
     const started = await next(e)
     if (!off && 'agentId' in started && started.agentId) {
-      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model }
+      // The moment of the spawn is taken now, before any wait: a report that comes while this
+      // agent's log is being set up must not make that agent's pane a slot for it.
+      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, spawnedAt: ++clockSeq }
       // The place in the queue is taken now, in spawn order; the work behind it is detached.
       let tracked: (found: { agent: Pane; title: string } | undefined) => void = () => {}
       const found = new Promise<{ agent: Pane; title: string } | undefined>(resolve => {
