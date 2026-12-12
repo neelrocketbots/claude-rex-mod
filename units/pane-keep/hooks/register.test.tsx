@@ -60,8 +60,10 @@ const B = pane('a2', 'Fix shop tests')
 
 // What the host was asked to do, as the test's hook sees the processes: closes and removed logs.
 const watch = (on: any) => {
-  const seen = { hostClosed: [] as string[], removed: [] as string[] }
+  const seen = { hostClosed: [] as string[], removed: [] as string[], sid: 's1', env: { REX_BLOCK: 'block:me', REX_SERVER: 'srv1' } as Record<string, string | undefined> }
   mock.store(on)
+  on('env.get', (_: unknown, e: any) => ({ value: seen.env[e.name] }))
+  on('session.id', () => ({ value: seen.sid }))
   on('command.register', () => ({ value: undefined }))
   on('session.start', () => ({ cwd: '/home/u' }))
   on('process.run', (_: unknown, e: any) => {
@@ -161,4 +163,70 @@ test('/subagent-log clear closes the kept panes and deletes their logs', { plugi
   expect(seen.removed).toContain(A.log.replace('.log', '.in'))
   expect(seen.removed).toContain(B.log.replace('.log', '.in'))
   expect(await log($)).toBe('No kept subagent panes.')
+})
+
+test('/subagent-log clear leaves a pane kept by another terminal instance: logs and entry go, the pane stays', { plugins: [fakePanes] }, async ($, on) => {
+  const seen = watch(on)
+  await $.session.start({ cwd: '/home/u' })
+  await seed($, A, B)
+  await finish($, 'a1', 'failed')
+  seen.env.TMUX = '/tmp/tmux-1/default,1,0'
+  await finish($, 'a2', 'failed')
+
+  // Clearing from the tmux session: a2 was made there, a1 was Rex's.
+  expect(await log($, 'clear')).toBe('Closed 1 kept subagent pane.\nReview totals.js: pane left open, close it by hand')
+
+  expect(seen.hostClosed).toEqual(['block:a2'])
+  expect(seen.removed).toContain(A.log)
+  expect(seen.removed).toContain(A.log.replace('.log', '.in'))
+  expect(await log($)).toBe('No kept subagent panes.')
+})
+
+test('a different tmux server with the same pane id is a stranger', { plugins: [fakePanes] }, async ($, on) => {
+  const seen = watch(on)
+  seen.env = { TMUX: '/tmp/tmux-1/default,1,0' }
+  await $.session.start({ cwd: '/home/u' })
+  await seed($, A)
+  await finish($, 'a1', 'failed')
+  seen.env = { TMUX: '/tmp/tmux-1/other,9,0' }
+
+  expect(await log($, 'clear')).toBe('Review totals.js: pane left open, close it by hand')
+
+  expect(seen.hostClosed).toEqual([])
+  expect(seen.removed).toEqual([A.log, A.log.replace('.log', '.in')])
+  expect(await log($)).toBe('No kept subagent panes.')
+})
+
+test('the same tmux server closes its own kept pane', { plugins: [fakePanes] }, async ($, on) => {
+  const seen = watch(on)
+  seen.env = { TMUX: '/tmp/tmux-1/default,1,0' }
+  await $.session.start({ cwd: '/home/u' })
+  await seed($, A)
+  await finish($, 'a1', 'failed')
+
+  expect(await log($, 'clear')).toBe('Closed 1 kept subagent pane.')
+  expect(seen.hostClosed).toEqual(['block:a1'])
+})
+
+test('iTerm2 panes close only in the session that made them', { plugins: [fakePanes] }, async ($, on) => {
+  const seen = watch(on)
+  seen.env = { TERM_PROGRAM: 'iTerm.app', ITERM_SESSION_ID: 'w0t0p0:G1' }
+  await $.session.start({ cwd: '/home/u' })
+  await seed($, A)
+  await finish($, 'a1', 'failed')
+  seen.sid = 's2'
+
+  expect(await log($, 'clear')).toBe('Review totals.js: pane left open, close it by hand')
+  expect(seen.hostClosed).toEqual([])
+})
+
+test('outside any terminal nothing is closed on the host', { plugins: [fakePanes] }, async ($, on) => {
+  const seen = watch(on)
+  seen.env = {}
+  await $.session.start({ cwd: '/home/u' })
+  await seed($, A)
+  await finish($, 'a1', 'failed')
+
+  expect(await log($, 'clear')).toBe('Review totals.js: pane left open, close it by hand')
+  expect(seen.hostClosed).toEqual([])
 })
