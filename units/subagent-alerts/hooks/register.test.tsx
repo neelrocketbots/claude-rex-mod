@@ -106,7 +106,7 @@ test('notify off notifies no single report', { options: { notify: 'off' } }, asy
   expect(seen.notices).toEqual([])
 })
 
-test('the last of several to report raises All subagents finished, whatever notify says', { options: { notify: 'off' } }, async ($, on) => {
+test('the last of several to report raises All subagents finished with notify failed', { options: { notify: 'failed' } }, async ($, on) => {
   // a1 is still listed as running when its own report arrives
   const seen = watch(on, [agent({ status: 'running' }), agent({ id: 'a2' })])
   await start($, 2)
@@ -116,7 +116,7 @@ test('the last of several to report raises All subagents finished, whatever noti
   expect(seen.notices).toEqual(['All subagents finished'])
 })
 
-test('one subagent alone raises no All subagents finished', { options: { notify: 'off' } }, async ($, on) => {
+test('one subagent alone raises no All subagents finished', { options: { notify: 'failed' } }, async ($, on) => {
   const seen = watch(on, [agent({})])
 
   await report($, seen)
@@ -150,13 +150,23 @@ test('notify all: a completed agent plays the sound', { options: { sound: 'Glass
   expect(seen.runs).toEqual([AFPLAY])
 })
 
-test('All subagents finished plays the sound even with notify off', { options: { sound: 'Glass', notify: 'off' } }, async ($, on) => {
+test('All subagents finished plays the sound with notify failed', { options: { sound: 'Glass', notify: 'failed' } }, async ($, on) => {
   const seen = watch(on, [agent({ status: 'running' }), agent({ id: 'a2' })])
   await start($, 2)
 
   await report($, seen)
 
   expect(seen.runs).toEqual([AFPLAY])
+})
+
+test('notify off raises no notification and no sound, even for the last of a batch or a failure', { options: { sound: 'Glass', notify: 'off' } }, async ($, on) => {
+  const seen = watch(on, [agent({ status: 'failed', }), agent({ id: 'a2' })])
+  await start($, 2)
+
+  await report($, seen, 'failed')
+
+  expect(seen.notices).toEqual([])
+  expect(seen.runs).toEqual([])
 })
 
 test('sound off runs nothing', { options: { notify: 'all' } }, async ($, on) => {
@@ -185,7 +195,7 @@ test('the last report of a batch raises only All subagents finished', { options:
   expect(seen.notices).toEqual(['All subagents finished'])
 })
 
-test('All subagents finished is per batch: a later lone agent raises nothing', { options: { notify: 'off' } }, async ($, on) => {
+test('All subagents finished is per batch: a later lone agent raises nothing', { options: { notify: 'failed' } }, async ($, on) => {
   const agents = [agent({ status: 'running' }), agent({ id: 'a2', status: 'running' })]
   const seen = watch(on, agents)
   await start($, 2)

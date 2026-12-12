@@ -16,7 +16,7 @@
     "notify": {
       "type": "string",
       "title": "Notifications",
-      "description": "Which reports raise a notification: only failed ones, all of them, or none",
+      "description": "Which reports raise a notification: failed ones and All subagents finished, every report, or none at all (no sound either)",
       "options": [
         "failed",
         "all",
@@ -27,7 +27,7 @@
     "sound": {
       "type": "string",
       "title": "Sound",
-      "description": "A system sound played when a subagent reports",
+      "description": "A system sound played with a notification (never when notifications are off)",
       "options": [
         "off",
         "Glass",

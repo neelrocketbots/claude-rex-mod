@@ -23,8 +23,9 @@ async function alert($: any, e: Report, toast: boolean, notify: string, sound: s
   if (others.length === 0) batch = new Set()
 
   if (toast) await Promise.resolve($.ui.toast(text)).catch(() => undefined)
-  // The last of a batch says so in place of its own notification.
-  const message = finished ? 'All subagents finished' : notify === 'all' || (notify === 'failed' && !ok) ? text : undefined
+  // `off` raises nothing. The last of a batch says so in place of its own notification.
+  const message =
+    notify === 'off' ? undefined : finished ? 'All subagents finished' : notify === 'all' || (notify === 'failed' && !ok) ? text : undefined
   if (message) await $.ui.notify(message).catch(() => undefined)
   // The sound goes with a notification.
   if (message && SOUNDS.includes(sound)) {
