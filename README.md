@@ -43,6 +43,8 @@ An input line stays at the bottom of the pane. What you enter is sent to the sub
 
 A pane closes 20 seconds after its subagent reports `completed` or `stopped`, and all remaining panes close when the session ends. A pane whose subagent `failed` is never closed by the mod: it stays for you to read and close. Logs live in `~/.cache/claude-subagent-panes/<session id>/` and are removed when the session ends (a failed pane's too).
 
+Changing the `panes` option reloads the mod; panes open at that moment are left for you to close.
+
 ## Off switches
 
 Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`.

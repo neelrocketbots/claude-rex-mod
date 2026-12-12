@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-type Mode = { noRoot?: boolean; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
+type Mode = { hangOn?: string; noRoot?: boolean; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -67,6 +67,7 @@ const world = (
   on('session.send', (_: unknown, e: any) => {
     seen.sent.push({ to: e.to, text: e.text })
 
+    if (e.text === 'stall') return new Promise(() => undefined)
     if (mode.sent === 'throw') throw new Error('gone')
 
     return mode.sent ?? { isDelivered: true }
@@ -77,6 +78,7 @@ const world = (
     seen.limits.push(e.init?.timeoutMs)
     if (seen.down) throw new Error('host down')
     if (mode.throws === true || (mode.throws === 'append' && argv[0] === '/bin/sh' && argv[1] === '-c' && argv[2]?.startsWith('cat'))) throw new Error('host down')
+    if (mode.hangOn && argv[0] === mode.hangOn) return new Promise(() => undefined)
     // an append that never answers
     if (mode.hang && argv[0] === '/bin/sh' && argv[2]?.startsWith('cat')) return new Promise(() => undefined)
     if (argv[0] === '/bin/rm') for (const path of argv.slice(2)) seen.logs.delete(path)
@@ -795,4 +797,85 @@ test('a tool call answers without waiting for its lines', async ($, on) => {
   await spawn($, 'one')
 
   expect(await call($, { tool: 'Bash', command: 'ls' })).toEqual({ result: {} })
+})
+
+test('escape sequences and control characters never reach the log', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = () => ({ result: {}, text: 'a\x1b[31mred\x1b[0m\x1b[r b\x1b]0;title\x07 c\x1b]52;c;SGVsbG8=\x07d\tx\x00\x07\r\x9b' })
+  await spawn($, 'one')
+  seen.messages.push(said('m1', 'hi \x1b[2Jthere \x1b]0;x\x1b\\ok'))
+
+  await call($, { tool: 'Bash', command: 'echo \x1b[31mred\x1b]0;evil\x07' })
+  await step($, 'a1')
+  await clock.advance(0)
+
+  const log = seen.logs.get(LOG) as string
+  expect(log).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/)
+  expect(log).toContain('⏺ Bash(echo red)\n  ⎿  ared b cd    x\n')
+  expect(log).toContain('⏺ hi there ok\n')
+})
+
+test('the description is one line in the header and the label', async ($, on) => {
+  const { runs, logs } = world(on, REX)
+
+  await spawn($, 'Review\n  totals.js\x1b[31m\tnow')
+
+  expect(logs.get(LOG)).toBe('Review totals.js now\nhaiku-5-5\n')
+  expect(runs.find(argv => argv[1] === 'split')).toContain('agent:Review totals.js now')
+})
+
+test('a spawn goes on without a pane after 4000 ms of opening, and nothing is tracked', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, undefined, { hangOn: '/bin/mkdir' })
+
+  const first = spawn($, 'one')
+  const second = spawn($, 'two')
+  await clock.advance(3999)
+  await clock.advance(1)
+
+  expect((await first).agentId).toBe('a1')
+  expect((await second).agentId).toBe('a2')
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  expect(seen.logs.size).toBe(0)
+})
+
+test('a send that never answers is not delivered after 3000 ms, and the poll goes on', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  seen.inboxes.set(INBOX, 'stall\n')
+  seen.inboxes.set(DIR + 'a2.in', 'hello\n')
+  await clock.advance(1000)
+  await clock.advance(3000)
+  await clock.advance(1000)
+
+  expect(seen.logs.get(LOG)).toContain('> stall\n  (not delivered)\n')
+  expect(seen.sent.map(s => s.text)).toEqual(['stall', 'hello'])
+  expect(seen.logs.get(DIR + 'a2.log')).toContain('> hello\n')
+})
+
+test('on the first spawn only, files that no pane owns are removed from the session folder', async ($, on) => {
+  const { runs } = world(on, REX)
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  const sweeps = runs.filter(argv => argv[0] === '/bin/sh' && argv[2]?.includes('for f in *.log *.in'))
+  expect(sweeps.length).toBe(1)
+  expect(sweeps[0]?.slice(3)).toEqual(['sh', DIR.slice(0, -1), 'a1.log', 'a1.in'])
+})
+
+test('a log line is cut on a whole character', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.inboxes.set(INBOX, '😀'.repeat(300) + '\n')
+  await clock.advance(1000)
+
+  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('> ' + '😀'.repeat(237) + '…')
 })

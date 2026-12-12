@@ -12,6 +12,11 @@ const LIMIT = { timeoutMs: 3000 }
 // are there, else a plain tail of the log, which cannot be typed into.
 const PANE_COMMAND =
   'if command -v perl >/dev/null 2>&1 && [ -f "$1" ]; then exec perl "$1" "$2" "$3"; else exec tail -n +1 -F "$2"; fi'
+const OPEN_DEADLINE_MS = 4000
+const SEND_LIMIT_MS = 3000
+// Removes the log and inbox files in the session's folder that no tracked pane owns.
+const LEFTOVERS =
+  'cd "$1" 2>/dev/null || exit 0; shift; for f in *.log *.in; do [ -e "$f" ] || continue; k=0; for n in "$@"; do [ "$f" = "$n" ] && k=1; done; [ $k = 0 ] && rm -f "$f"; done; exit 0'
 const MAX_LINE = 240
 const MAX_REPLY_LINES = 12
 const MAX_REPLY_CHARS = 1200
@@ -50,7 +55,7 @@ const callLine = (e: Record<string, unknown>, pane: Pick<Pane, 'root' | 'home'>)
     : first
   const summary = shorten(String(arg ?? '').replace(/\s+/g, ' ').trim(), pane)
 
-  return '⏺ ' + tool + (summary ? '(' + (summary.length > MAX_SUMMARY ? summary.slice(0, MAX_SUMMARY - 1) + '…' : summary) + ')' : '')
+  return '⏺ ' + tool + (summary ? '(' + (summary.length > MAX_SUMMARY ? head(summary, MAX_SUMMARY - 1) + '…' : summary) + ')' : '')
 }
 
 // What a call answered, as the lines under it: up to three, then how many more.
@@ -78,7 +83,25 @@ export const shorten = (text: string, dirs: { root: string; home: string }) => {
   return out
 }
 
-const cap = (text: string) => (text.length > MAX_LINE ? text.slice(0, MAX_LINE - 1) + '…' : text)
+// The first n characters, never half of one.
+const head = (text: string, n: number) => Array.from(text).slice(0, n).join('')
+const length = (text: string) => Array.from(text).length
+
+const cap = (text: string) => (length(text) > MAX_LINE ? head(text, MAX_LINE - 1) + '…' : text)
+
+// What a terminal must never be sent: escape sequences (CSI, OSC and the other string
+// forms up to BEL or ST, and the two-character ones) and every control character but the
+// newline. Tabs become spaces.
+export const strip = (text: string) =>
+  text
+    .replace(/\t/g, '    ')
+    .replace(/\x1b[\]P_^X][^\x07\x1b\n]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]?/g, '')
+    .replace(/\x1b[ -/]*[0-~]?/g, '')
+    .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '')
+
+// A description on one line.
+const oneLine = (text: string) => strip(text).replace(/\s+/g, ' ').trim()
 
 // What a subagent said, kept to a few lines: one blank line at most between others.
 const clip = (text: string) => {
@@ -91,8 +114,8 @@ const clip = (text: string) => {
   while (lines[lines.length - 1] === '') lines.pop()
   let out = lines.slice(0, MAX_REPLY_LINES).join('\n')
   let cut = lines.length > MAX_REPLY_LINES
-  if (out.length > MAX_REPLY_CHARS) {
-    out = out.slice(0, MAX_REPLY_CHARS)
+  if (length(out) > MAX_REPLY_CHARS) {
+    out = head(out, MAX_REPLY_CHARS)
     cut = true
   }
 
@@ -112,6 +135,8 @@ const later = (fn: () => Promise<unknown>) => {
   work = work.then(fn).catch(() => undefined)
 }
 let poller: { cancel: () => void } | undefined
+// Whether this module load has looked for files no pane of it tracks.
+let cleaned = false
 let busy = false
 
 const sysOf = ($: EngineInterface): Sys => ({
@@ -122,7 +147,7 @@ const append = async ($: EngineInterface, agentId: string, text: string, tail = 
   const pane = held.get(agentId)
   if (!pane) return
   pane.tail = tail
-  const capped = text.split('\n').map(cap).join('\n')
+  const capped = strip(text).split('\n').map(cap).join('\n')
   await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], capped + '\n').catch(() => undefined)
 }
 
@@ -150,6 +175,19 @@ const removeFiles = async ($: EngineInterface, pane: Pane) => {
   await sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox]).catch(() => undefined)
 }
 
+// A wait that never holds longer than ms: the answer, or nothing.
+const within = async <T,>($: EngineInterface, ms: number, wait: Promise<T>): Promise<T | undefined> => {
+  let timer: { cancel: () => void } | undefined
+  const late = new Promise<undefined>(resolve => {
+    timer = $.clock.after(ms, () => resolve(undefined))
+  })
+  try {
+    return await Promise.race([wait, late])
+  } finally {
+    timer?.cancel()
+  }
+}
+
 // One pass over every open pane's inbox: new lines go to the subagent, and each is echoed
 // into the pane as "you: ...", or answered there when it cannot be delivered.
 const poll = async ($: EngineInterface) => {
@@ -170,7 +208,7 @@ const poll = async ($: EngineInterface) => {
           await append($, agentId, '\n> ' + typed + '\n  (not delivered: the subagent had finished)')
           continue
         }
-        const sent = await $.session.send({ to: { agentId }, text: typed }).catch(() => undefined)
+        const sent = await within($, SEND_LIMIT_MS, $.session.send({ to: { agentId }, text: typed }).catch(() => undefined))
         await append($, agentId, '\n> ' + typed + (sent?.isDelivered ? '' : '\n  (not delivered)'))
       }
     }
@@ -183,10 +221,12 @@ const poll = async ($: EngineInterface) => {
 
 // Opens the pane for a new agent: the terminal answers where, the log is written, the
 // terminal splits, and the pane is kept. No terminal, no place or no pane: nothing is kept.
-const open = async ($: EngineInterface, off: boolean, input: { agentId: string; title: string; model: string }) => {
+// A spawn waits for it at most OPEN_DEADLINE_MS, its time in the queue included; once the
+// spawn has gone on (ctl.over), the open stops at its next step and keeps nothing.
+const open = async ($: EngineInterface, off: boolean, input: { agentId: string; title: string; model: string }, ctl: { over: boolean }) => {
   const sys = sysOf($)
   const home = await $.env.get('HOME')
-  if (off || !home || (await $.env.get('SUBAGENT_PANES')) === 'off' || held.has(input.agentId)) return
+  if (ctl.over || off || !home || (await $.env.get('SUBAGENT_PANES')) === 'off' || held.has(input.agentId)) return
   const terminal = detect(
     {
       TMUX_PANE: await $.env.get('TMUX_PANE'),
@@ -198,7 +238,7 @@ const open = async ($: EngineInterface, off: boolean, input: { agentId: string; 
   )
   if (!terminal) return
   const place = await terminal.place([...held.values()].map(p => p.pane))
-  if (!place) return
+  if (!place || ctl.over) return
   const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
   const log = dir + '/' + input.agentId + '.log'
   const inbox = dir + '/' + input.agentId + '.in'
@@ -207,9 +247,18 @@ const open = async ($: EngineInterface, off: boolean, input: { agentId: string; 
   const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
   const script = env.CLAUDE_PLUGIN_ROOT ? env.CLAUDE_PLUGIN_ROOT + '/bin/pane.pl' : ''
   await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
-  await $.fs.write(log, input.title + '\n' + short(input.model) + '\n')
-  const pane = await terminal.split(place, 'agent:' + input.title.slice(0, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, log, inbox])
-  if (!pane) {
+  // After a reload or a crash: files of panes this module does not track.
+  if (!cleaned) {
+    cleaned = true
+    const keep = [...held.values()].flatMap(p => [p.log, p.inbox]).concat([log, inbox]).map(path => path.slice(dir.length + 1))
+    await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => undefined)
+  }
+  if (ctl.over) return
+  const title = oneLine(input.title) || 'subagent'
+  await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n')
+  const pane = await terminal.split(place, 'agent:' + title.slice(0, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, log, inbox])
+  if (!pane || ctl.over) {
+    if (pane) await terminal.close(pane)
     await sys.run(['/bin/rm', '-f', log])
 
     return
@@ -239,9 +288,11 @@ export const register: Register = (on, options) => {
     const started = await next(e)
     if (!off && 'agentId' in started && started.agentId) {
       const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model }
-      const run = placing.then(() => open($, off, input))
+      const ctl = { over: false }
+      const run = placing.then(() => open($, off, input, ctl))
       placing = run.catch(() => undefined)
-      await run.catch(() => undefined)
+      await within($, OPEN_DEADLINE_MS, run.catch(() => undefined))
+      ctl.over = true
     }
 
     return started
@@ -303,7 +354,11 @@ export const register: Register = (on, options) => {
   // once, so many cannot use up the end's time limit. A pane whose agent failed stays,
   // and every pane's files go.
   on('session.end', async ($, e, next) => {
-    poller?.cancel()
+    try {
+      poller?.cancel()
+    } catch {
+      // Ending must never fail for the poller.
+    }
     poller = undefined
     const panes = [...held]
     held.clear()
