@@ -42,19 +42,32 @@ const line = (e: Record<string, unknown>) => {
   return (String(e.tool) + ' ' + String(arg).replace(/\s+/g, ' ')).trim().slice(0, 120)
 }
 
+// The pane is a view: its own work runs detached, and whatever it throws or rejects is swallowed.
+const quietly = (work: () => unknown) => {
+  try {
+    void Promise.resolve(work()).catch(() => undefined)
+  } catch {
+    // a synchronous failure is swallowed too
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'subagents',
       description: 'Show this session\'s subagents in a pane',
     })
-    void $.ui.open({ id: PANE, title: 'Subagents' })
+    quietly(() => $.ui.open({ id: PANE, title: 'Subagents' }))
     // Elapsed time and tokens move while an agent runs: redraw every two seconds
     // then, and say how many run in the status line.
     $.clock.every(2000, async () => {
-      const live = (await $.agent.list()).filter(isLive).length
-      $.ui.status(live === 0 ? undefined : live + (live === 1 ? ' subagent' : ' subagents') + ' running')
-      if (live > 0) await update($, tick, n => n + 1)
+      try {
+        const live = (await $.agent.list()).filter(isLive).length
+        $.ui.status(live === 0 ? undefined : live + (live === 1 ? ' subagent' : ' subagents') + ' running')
+        if (live > 0) await update($, tick, n => n + 1)
+      } catch {
+        // The next tick tries again.
+      }
     })
 
     return next(e)
@@ -75,16 +88,15 @@ export const register: Register = on => {
   })
 
   on('tool.call', async ($, e, next) => {
+    const result = await next(e)
     const id = e.agentId
     if (id) {
       const text = line(e as unknown as Record<string, unknown>)
-      // The pane is a view: a write that fails must not hold up the call.
-      await update($, calls, log => ({ ...log, [id]: [...(log[id] ?? []), text].slice(-KEPT) })).catch(
-        () => undefined,
-      )
+      // The pane is a view: the call is answered first, and the write that follows is detached.
+      quietly(() => update($, calls, log => ({ ...log, [id]: [...(log[id] ?? []), text].slice(-KEPT) })))
     }
 
-    return next(e)
+    return result
   })
 
   on('agent.report', async ($, e, next) => {

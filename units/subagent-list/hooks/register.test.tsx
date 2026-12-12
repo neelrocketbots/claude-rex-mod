@@ -1,5 +1,5 @@
 import type { AgentInfo } from 'claude-code'
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const PANE = {
   plugin: 'subagent-list',
@@ -85,4 +85,43 @@ test('nothing is run on the host', async ($, on) => {
   await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
 
   expect(runs.length).toBe(0)
+})
+
+test('a pane that fails to open does not fail the session start', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'subagents' } }))
+  on('ui.open', () => {
+    throw new Error('no room')
+  })
+  on('session.start', () => ({ cwd: '/' }))
+
+  expect(await $.session.start({ cwd: '/' } as never)).toEqual({ cwd: '/' })
+})
+
+test('a redraw tick that fails leaks nothing, and a later tick still runs', async ($, on) => {
+  const clock = mock.clock(on)
+  let fail = true
+  const asked: number[] = []
+  on('command.register', () => ({ value: { command: 'subagents' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', () => ({ cwd: '/' }))
+  on('ui.status', () => ({ value: undefined }))
+  on('agent.list', () => {
+    asked.push(1)
+    if (fail) throw new Error('list down')
+
+    return { value: [] }
+  })
+
+  await $.session.start({ cwd: '/' } as never)
+  await clock.advance(2000)
+  fail = false
+  await clock.advance(2000)
+
+  expect(asked.length).toBe(2)
+})
+
+test('tool.call answers with the answer of the engine', async ($, on) => {
+  on('tool.call', () => ({ result: { ok: true } }))
+
+  expect(await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })).toEqual({ result: { ok: true } })
 })
