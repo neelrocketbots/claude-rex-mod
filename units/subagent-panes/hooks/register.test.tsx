@@ -11,6 +11,7 @@ const caller = {
         e.command === 'append' ? await $.panes.append(input)
         : e.command === 'close' ? await $.panes.close(input)
         : e.command === 'host' ? await $.panes.host(input)
+        : e.command === 'command' ? await $.panes.command(input)
         : await $.panes.list()
 
       return { text: JSON.stringify(out ?? null) }
@@ -20,7 +21,7 @@ const caller = {
 const call = async ($: any, command: string, input: unknown = {}) =>
   JSON.parse((await $.command.run({ command, args: JSON.stringify(input) })).text)
 
-type Fake = { runs: string[][]; logs: Map<string, string> }
+type Fake = { runs: string[][]; logs: Map<string, string>; limits: Array<number | undefined>; down: boolean }
 
 // A stand-in for Rex: it keeps the window's layout and answers the commands the unit runs.
 // `broken` is a Rex that is not running: every command exits 1 and prints nothing.
@@ -31,7 +32,7 @@ const host = (
   size = { columns: 200, rows: 50, cell_width_px: 8, cell_height_px: 16 },
   mode: { broken?: boolean; gone?: boolean; off?: boolean; noHome?: boolean; throws?: boolean | 'append' } = {},
 ): Fake => {
-  const fake: Fake = { runs: [], logs: new Map() }
+  const fake: Fake = { runs: [], logs: new Map(), limits: [], down: false }
   let made = 0
   let layout: any = { rect: [0, 0, 1, 1], block_id: 'block:me' }
   const split = (node: any, block: string, dir: string, fresh: string): any => {
@@ -52,6 +53,7 @@ const host = (
     value: e.name === 'REX_BLOCK' ? rexBlock : e.name === 'HOME' ? (mode.noHome ? '' : '/home/u') : e.name === 'SUBAGENT_PANES' && mode.off ? 'off' : undefined,
   }))
   on('session.id', () => ({ value: 's1' }))
+  on('session.end', () => ({ sessionId: 's1' }))
   on('fs.write', (_: unknown, e: any) => {
     fake.logs.set(e.path, e.text)
 
@@ -60,6 +62,8 @@ const host = (
   on('process.run', (_: unknown, e: any) => {
     const argv: string[] = [...e.argv]
     fake.runs.push(argv)
+    fake.limits.push(e.init?.timeoutMs)
+    if (fake.down) throw new Error('host down')
     if (mode.throws === true || (mode.throws === 'append' && argv[0] === '/bin/sh')) throw new Error('host down')
     if (argv[0] === '/bin/rm') fake.logs.delete(argv[2] as string)
     if (argv[0] === '/bin/sh') {
@@ -317,4 +321,71 @@ test('with no failure the observed answers are the ones the failing tests compar
   host(on, 'block:me')
 
   expect(await observed($, clock)).toBe(EXPECTED)
+})
+
+test('a session that ends before the timer closes its panes and removes their logs', { plugins: [caller] }, async ($, on) => {
+  mock.clock(on)
+  const { runs, logs } = host(on, 'block:me')
+
+  await spawn($, 'one')
+  await $.session.end({ reason: 'exit' } as never)
+
+  expect(runs.some(argv => argv.join(' ') === 'rex block close block:n1')).toBe(true)
+  expect(logs.has(LOG)).toBe(false)
+  expect(await call($, 'list')).toEqual([])
+})
+
+test('a session that ends leaves a pane another unit keeps', { plugins: [caller, {
+  name: 'keeper',
+  register: (on: any) => {
+    on('panes.close', () => ({ value: undefined }))
+  },
+}] }, async ($, on) => {
+  mock.clock(on)
+  const { runs, logs } = host(on, 'block:me')
+
+  await spawn($, 'one')
+  await $.session.end({ reason: 'exit' } as never)
+
+  expect(runs.some(argv => argv.slice(0, 3).join(' ') === 'rex block close')).toBe(false)
+  expect(logs.has(LOG)).toBe(true)
+})
+
+test('a failing host at the end does not fail the session end', { plugins: [caller] }, async ($, on) => {
+  mock.clock(on)
+  const fake = host(on, 'block:me')
+
+  await spawn($, 'one')
+  fake.down = true
+
+  await $.session.end({ reason: 'exit' } as never)
+})
+
+test('the log folder is private and every host call a spawn waits on has a time limit', { plugins: [caller] }, async ($, on) => {
+  mock.clock(on)
+  const { limits, runs } = host(on, 'block:me')
+
+  await spawn($, 'one')
+
+  expect(runs.some(argv => argv.join(' ') === '/bin/mkdir -p -m 700 /home/u/.cache/claude-subagent-panes/s1')).toBe(true)
+  expect(limits.length).toBeGreaterThan(3)
+  expect(limits.every(ms => ms === 3000)).toBe(true)
+})
+
+test('the pane command is a plain tail of the log, and the split runs what another unit makes of it', { plugins: [caller, {
+  name: 'wrapper',
+  register: (on: any) => {
+    on('panes.command', async (_: any, e: any, next: any) => {
+      const plain = await next(e)
+
+      return { value: ['wrapped', ...plain.value] }
+    })
+  },
+}] }, async ($, on) => {
+  const { runs } = host(on, 'block:me')
+
+  expect(await call($, 'command', { agentId: 'a1', log: 'x.log' })).toEqual(['wrapped', 'tail', '-n', '+1', '-F', 'x.log'])
+  await spawn($, 'one')
+
+  expect(runs.find(argv => argv[1] === 'split')?.join(' ')).toContain('-- wrapped tail -n +1 -F ' + LOG)
 })

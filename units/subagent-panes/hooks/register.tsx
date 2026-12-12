@@ -4,6 +4,8 @@ import type { PanesHostAction, PanesHostResult, PanesPane } from '../types'
 import { choosePlace } from './layout'
 
 const CLOSE_AFTER_MS = 20000
+// A host call that a spawn waits on never holds it longer than this.
+const HOST_TIMEOUT = { timeoutMs: 3000 }
 
 const short = (model?: string) => (model ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
 
@@ -81,6 +83,8 @@ const panesOf = (reach: Reach) => {
       if (!pane) return
       await reach.run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], input.text + '\n').catch(() => undefined)
     },
+    // What the pane runs; a unit may hook this to wrap the reader (pane-talk does).
+    command: async (input: { agentId: string; log: string }) => ['tail', '-n', '+1', '-F', input.log],
     close: async (input: { agentId: string; status: 'completed' | 'failed' | 'stopped' }) => {
       const pane = held.get(input.agentId)
       if (!pane) return undefined
@@ -104,16 +108,17 @@ const open = async ($: EngineInterface, input: { agentId: string; title: string;
   if (!place) return
   const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
   const log = dir + '/' + input.agentId + '.log'
-  await $.process.run(['/bin/mkdir', '-p', dir])
+  // Only the person may read what the subagents did.
+  await $.process.run(['/bin/mkdir', '-p', '-m', '700', dir], HOST_TIMEOUT)
   await $.fs.write(log, input.title + '\n' + short(input.model) + '\n\n')
   const { pane } = await $.panes.host({
     do: 'split',
     place,
     label: 'agent:' + input.title.slice(0, 40),
-    argv: ['tail', '-n', '+1', '-F', log],
+    argv: await $.panes.command({ agentId: input.agentId, log }),
   })
   if (!pane) {
-    await $.process.run(['/bin/rm', '-f', log])
+    await $.process.run(['/bin/rm', '-f', log], HOST_TIMEOUT)
 
     return
   }
@@ -133,7 +138,7 @@ export const register: Register = on => {
     return {
       ...beneath,
       panes: panesOf({
-        run: (argv, stdin) => beneath.process.run(argv, stdin === undefined ? undefined : { stdin }),
+        run: (argv, stdin) => beneath.process.run(argv, stdin === undefined ? HOST_TIMEOUT : { stdin, ...HOST_TIMEOUT }),
         rexBlock: () => beneath.env.get('REX_BLOCK'),
       }),
     }
@@ -149,6 +154,22 @@ export const register: Register = on => {
     }
 
     return started
+  })
+
+  // A session that ends before the 20 s timer would leave its panes and logs: close them
+  // now, awaited, since the unit's `$` answers only until this hook returns. A pane another
+  // unit keeps (it answers nothing) stays.
+  on('session.end', async ($, e, next) => {
+    try {
+      for (const pane of await $.panes.list()) {
+        const gone = await $.panes.close({ agentId: pane.agentId, status: 'stopped' }).catch(() => undefined)
+        if (gone) await $.panes.host({ do: 'close', pane: gone.pane }).catch(() => undefined)
+      }
+    } catch {
+      // Ending must never wait on or fail for a pane.
+    }
+
+    return next(e)
   })
 
   on('tool.call', async ($, e, next) => {

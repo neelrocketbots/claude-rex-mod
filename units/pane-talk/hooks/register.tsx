@@ -8,7 +8,8 @@ const READER =
 const POLL_MS = 1000
 
 // Lines handled so far per agent, and agents that have reported. Module variables: a reload
-// forgets them with the panes subagent-panes holds, so a fresh pane starts from line one.
+// forgets them with the panes subagent-panes holds. A pane first seen by the poll (not made
+// since the module loaded) starts at its inbox's current end, so a reload never resends.
 const handled = new Map<string, number>()
 const reported = new Set<string>()
 let busy = false
@@ -24,8 +25,13 @@ const poll = async ($: EngineInterface) => {
   try {
     for (const pane of await $.panes.list()) {
       const text = await $.fs.read(inboxOf(pane.log)).catch(() => undefined)
+      const lines = text === undefined ? [] : text.split('\n').slice(0, -1)
+      // First sight of a pane that was open before this module loaded: what is typed already was handled.
+      if (!handled.has(pane.agentId)) {
+        handled.set(pane.agentId, lines.length)
+        continue
+      }
       if (text === undefined) continue
-      const lines = text.split('\n').slice(0, -1)
       const fresh = lines.slice(handled.get(pane.agentId) ?? 0)
       handled.set(pane.agentId, lines.length)
       for (const line of fresh) {
@@ -59,13 +65,15 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The pane runs the reader beside the tail; the host splits it as it would the plain tail.
-  on('panes.host', async ($, e, next) => {
-    const log = e.do === 'split' && e.argv[0] === 'tail' ? e.argv.at(-1) : undefined
-    if (e.do === 'split' && log?.endsWith('.log'))
-      return next({ ...e, argv: ['/bin/sh', '-c', READER, 'sh', log, inboxOf(log)] })
+  // The pane runs the reader beside the tail. The spawn asks panes.command for what the
+  // split runs, whichever terminal unit makes the split, so this cannot be bypassed.
+  on('panes.command', async ($, e, next) => {
+    const made = await next(e)
+    if (!made?.value || !e.log.endsWith('.log')) return made
+    // A pane made now has nothing typed yet.
+    handled.set(e.agentId, 0)
 
-    return next(e)
+    return { value: ['/bin/sh', '-c', READER, 'sh', e.log, inboxOf(e.log)] }
   })
 
   on('agent.report', async ($, e, next) => {

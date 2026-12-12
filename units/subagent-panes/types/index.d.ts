@@ -14,6 +14,8 @@ export type Panes = {
   append: (input: { agentId: string; text: string }) => Promise<void>
   /** Forgets the agent's pane and deletes its log. Answers the pane so the caller can close it on the host; undefined when there was none. A unit that keeps a pane answers undefined without calling next. */
   close: (input: { agentId: string; status: 'completed' | 'failed' | 'stopped' }) => Promise<PanesPane | undefined>
+  /** The argv a pane runs, following `log`. A unit may hook this to wrap the reader; the spawn passes the answer as the split's argv. */
+  command: (input: { agentId: string; log: string }) => Promise<string[]>
   list: () => Promise<PanesPane[]>
 }
 

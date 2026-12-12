@@ -19,6 +19,7 @@ const fakePanes = {
 
             return {}
           },
+          command: async (input: { log: string }) => ['tail', '-n', '+1', '-F', input.log],
           track: async () => undefined,
           append: async (input: unknown) => {
             await beneath.process.run(['append', JSON.stringify(input)])
@@ -41,11 +42,7 @@ const fakePanes = {
 
       return { text: 'ok' }
     })
-    on('command.run', { command: 'host' }, async ($: any, e: any) => {
-      await $.panes.host(JSON.parse(e.args))
-
-      return { text: 'ok' }
-    })
+    on('command.run', { command: 'command' }, async ($: any, e: any) => ({ text: JSON.stringify(await $.panes.command(JSON.parse(e.args))) }))
     on('command.run', { command: 'close' }, async ($: any, e: any) => {
       await $.panes.close(JSON.parse(e.args))
 
@@ -87,9 +84,11 @@ const world = (on: any, delivered: unknown = { isDelivered: true }) => {
   return { seen, clock }
 }
 const seed = ($: any) => $.command.run({ command: 'seed', args: JSON.stringify(pane) })
+// A pane made while the module is loaded: the spawn asks panes.command for what it runs.
 const start = async ($: any) => {
   await $.session.start({ cwd: '/home/u' })
   await seed($)
+  await $.command.run({ command: 'command', args: JSON.stringify({ agentId: 'a1', log: LOG }) })
 }
 
 test('a line typed in the pane is sent to that subagent', { plugins: [fakePanes] }, async ($, on) => {
@@ -161,29 +160,28 @@ test('a pane with no inbox yet is left alone', { plugins: [fakePanes] }, async (
 })
 
 test('the pane runs a reader beside the tail, with the inbox next to the log', { plugins: [fakePanes] }, async ($, on) => {
-  const { seen } = world(on)
-  await start($)
+  world(on)
+  await $.session.start({ cwd: '/home/u' })
 
-  await $.command.run({
-    command: 'host',
-    args: JSON.stringify({ do: 'split', place: { anchor: 'block:me', split: 'right' }, label: 'agent:x', argv: ['tail', '-n', '+1', '-F', LOG] }),
-  })
+  const argv = JSON.parse((await $.command.run({ command: 'command', args: JSON.stringify({ agentId: 'a1', log: LOG }) })).text)
 
-  const [action] = seen.hosted
-  expect(action.argv.slice(0, 2)).toEqual(['/bin/sh', '-c'])
-  expect(action.argv.slice(3)).toEqual(['sh', LOG, INBOX])
-  expect(action.argv[2]).toContain('tail -n +1 -F "$1"')
-  expect(action.argv[2]).toContain('>> "$2"')
-  expect(action.label).toBe('agent:x')
+  expect(argv.slice(0, 2)).toEqual(['/bin/sh', '-c'])
+  expect(argv.slice(3)).toEqual(['sh', LOG, INBOX])
+  expect(argv[2]).toContain('tail -n +1 -F "$1"')
+  expect(argv[2]).toContain('>> "$2"')
 })
 
-test('other host actions pass through untouched', { plugins: [fakePanes] }, async ($, on) => {
-  const { seen } = world(on)
-  await start($)
+test('after a reload alone, lines typed before it are not sent again', { plugins: [fakePanes] }, async ($, on) => {
+  const { seen, clock } = world(on)
+  await $.session.start({ cwd: '/home/u' })
+  await seed($)
 
-  await $.command.run({ command: 'host', args: JSON.stringify({ do: 'close', pane: 'block:a1' }) })
+  seen.inbox = 'old one\nold two\n'
+  await clock.advance(1000)
+  seen.inbox = 'old one\nold two\nnew\n'
+  await clock.advance(1000)
 
-  expect(seen.hosted).toEqual([{ do: 'close', pane: 'block:a1' }])
+  expect(seen.sent).toEqual([{ to: 'a1', text: 'new' }])
 })
 
 test('the inbox is deleted when the pane closes', { plugins: [fakePanes] }, async ($, on) => {
