@@ -1,7 +1,7 @@
 # subagent-panes
 
-[![Release](https://img.shields.io/github/v/release/neelrocketbots/claude-subagent-mods)](https://github.com/neelrocketbots/claude-subagent-mods/releases/latest)
-[![License](https://img.shields.io/github/license/neelrocketbots/claude-subagent-mods)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/neelrocketbots/claude-subagent-panes)](https://github.com/neelrocketbots/claude-subagent-panes/releases/latest)
+[![License](https://img.shields.io/github/license/neelrocketbots/claude-subagent-panes)](LICENSE)
 
 A Claude Code mod that opens a terminal pane for each subagent, laid out like Claude Code's own view of one.
 
@@ -10,8 +10,8 @@ A Claude Code mod that opens a terminal pane for each subagent, laid out like Cl
 ## Install
 
 ```
-claude plugin marketplace add neelrocketbots/claude-subagent-mods
-claude plugin install subagent-panes@claude-subagent-mods
+claude plugin marketplace add neelrocketbots/claude-subagent-panes
+claude plugin install subagent-panes@claude-subagent-panes
 ```
 
 ## Terminals
