@@ -52,7 +52,7 @@ export const register: Register = (on, options) => {
       // on the host; after a reload that unit no longer knows it, and the log is removed here.
       await $.panes.close({ agentId: pane.agentId, status: 'completed' }).catch(() => undefined)
       await $.panes.host({ do: 'close', pane: pane.pane }).catch(() => undefined)
-      await $.process.run(['/bin/rm', '-f', pane.log]).catch(() => undefined)
+      await $.process.run(['/bin/rm', '-f', pane.log, pane.log.replace(/\.log$/, '.in')]).catch(() => undefined)
       await $.store.delete(ids[i] as string)
     }
 

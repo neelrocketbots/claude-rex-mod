@@ -69,7 +69,7 @@ const watch = (on: any) => {
       const action = JSON.parse(e.argv[1])
       if (action.do === 'close') seen.hostClosed.push(action.pane)
     }
-    if (e.argv[0] === '/bin/rm') seen.removed.push(e.argv[2])
+    if (e.argv[0] === '/bin/rm') seen.removed.push(...e.argv.slice(2))
 
     return { value: { exitCode: 0, stdout: '', stderr: '' } }
   })
@@ -158,5 +158,7 @@ test('/subagent-log clear closes the kept panes and deletes their logs', { plugi
   expect(seen.hostClosed).toEqual(['block:a1', 'block:a2'])
   expect(seen.removed).toContain(A.log)
   expect(seen.removed).toContain(B.log)
+  expect(seen.removed).toContain(A.log.replace('.log', '.in'))
+  expect(seen.removed).toContain(B.log.replace('.log', '.in'))
   expect(await log($)).toBe('No kept subagent panes.')
 })

@@ -12,6 +12,7 @@ const POLL_MS = 1000
 const handled = new Map<string, number>()
 const reported = new Set<string>()
 let busy = false
+let polling = false
 
 const inboxOf = (log: string) => log.replace(/\.log$/, '.in')
 
@@ -49,7 +50,11 @@ const poll = async ($: EngineInterface) => {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    $.clock.every(POLL_MS, () => poll($))
+    // One poller per module load, however many times the session starts.
+    if (!polling) {
+      polling = true
+      $.clock.every(POLL_MS, () => poll($))
+    }
 
     return next(e)
   })
@@ -75,9 +80,11 @@ export const register: Register = on => {
     const gone = await next(e)
     // A call on a noun answers { value }.
     const pane = gone?.value
+    // No pane came back: another unit kept it, and its state stays as it was.
+    if (!pane) return gone
     handled.delete(e.agentId)
     reported.delete(e.agentId)
-    if (pane) await $.process.run(['/bin/rm', '-f', inboxOf(pane.log)]).catch(() => undefined)
+    await $.process.run(['/bin/rm', '-f', inboxOf(pane.log)]).catch(() => undefined)
 
     return gone
   })

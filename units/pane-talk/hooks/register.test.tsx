@@ -194,3 +194,43 @@ test('the inbox is deleted when the pane closes', { plugins: [fakePanes] }, asyn
 
   expect(seen.removed).toEqual([LOG, INBOX])
 })
+
+// Another unit that keeps a pane the way pane-keep does: it answers the close with nothing,
+// without next. Placed above pane-talk's hook and then below it.
+const keeper = (tier: 'prepend' | 'append') => ({
+  name: 'keeper-' + tier,
+  tier,
+  register: (on: any) => {
+    on('panes.close', () => ({ value: undefined }))
+  },
+})
+
+for (const tier of ['prepend', 'append'] as const) {
+  test('a kept pane (' + tier + ' the keeper) keeps its state: nothing is re-sent, and a late line says so once', { plugins: [fakePanes, keeper(tier)] }, async ($, on) => {
+    const { seen, clock } = world(on)
+    await start($)
+    seen.inbox = 'one\n'
+    await clock.advance(1000)
+    await $.agent.report({ agentId: 'a1', status: 'failed', text: 'broke' } as never)
+
+    await $.command.run({ command: 'close', args: JSON.stringify({ agentId: 'a1', status: 'failed' }) })
+    seen.inbox = 'one\ntwo\n'
+    await clock.advance(1000)
+    await clock.advance(1000)
+
+    expect(seen.removed).toEqual([])
+    expect(seen.sent).toEqual([{ to: 'a1', text: 'one' }])
+    expect(seen.appended).toEqual(['you: one', 'not sent: this subagent has already reported'])
+  })
+}
+
+test('a second session.start does not start a second poller', { plugins: [fakePanes] }, async ($, on) => {
+  const { seen, clock } = world(on)
+  await start($)
+  await $.session.start({ cwd: '/home/u' })
+
+  seen.inbox = 'one\n'
+  await clock.advance(1000)
+
+  expect(seen.sent).toEqual([{ to: 'a1', text: 'one' }])
+})
