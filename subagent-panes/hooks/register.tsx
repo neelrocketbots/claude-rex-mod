@@ -41,6 +41,8 @@ type Pane = {
   handled: number
   root: string
   home: string
+  // A step of the agent's loop in progress: its reply is read when it ends.
+  step?: { done: Promise<void>; end: () => void }
   // The uuid of the last message of the agent read, and the last text shown from it.
   after?: string
   lastText: string
@@ -82,8 +84,12 @@ const resultLines = (tool: string, result: Record<string, any> | undefined): str
   if (typeof result.deny === 'string' || result.isError) return ['Error: ' + (rows[0] ?? '')]
   if (rows.length === 0) return []
   if (tool === 'Read') return ['Read ' + (result.result?.file?.numLines ?? rows.length) + ' lines']
+  // wc and the like pad their numbers: drop the indent the shown lines share.
+  const shown = rows.slice(0, MAX_RESULT_LINES)
+  const indent = Math.min(...shown.filter(row => row.trim() !== '').map(row => (/^ */.exec(row) as RegExpExecArray)[0].length))
+  const flush = shown.map(row => row.slice(indent))
 
-  return [...rows.slice(0, MAX_RESULT_LINES), ...(rows.length > MAX_RESULT_LINES ? ['… +' + (rows.length - MAX_RESULT_LINES) + ' lines'] : [])]
+  return [...flush, ...(rows.length > MAX_RESULT_LINES ? ['… +' + (rows.length - MAX_RESULT_LINES) + ' lines'] : [])]
 }
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -142,12 +148,18 @@ const held = new Map<string, Pane>()
 let placing: Promise<unknown> = Promise.resolve()
 // Session folders already made.
 const made = new Set<string>()
-// Work on observed calls (log lines, the timer): one chain keeps the lines in order, and
-// nothing waits for it, so what the mod observes is never held up or failed.
-let work: Promise<unknown> = Promise.resolve()
-const later = (fn: () => Promise<unknown>) => {
-  work = work.then(fn).catch(() => undefined)
+// Work on observed calls (log lines, the timer): one chain per agent keeps its lines in
+// order, and nothing waits for it, so what the mod observes is never held up or failed.
+const chains = new Map<string, Promise<unknown>>()
+const enqueue = (key: string, fn: () => Promise<unknown>) => {
+  const run = (chains.get(key) ?? Promise.resolve()).then(fn).catch(() => undefined)
+  chains.set(key, run)
+
+  return run
 }
+const later = (key: string, fn: () => Promise<unknown>) => void enqueue(key, fn)
+// How long a call line waits for the reply of its own step to be read.
+const STEP_WAIT_MS = 1500
 let poller: { cancel: () => void } | undefined
 // Whether this module load has looked for files no pane of it tracks.
 let cleaned = false
@@ -433,10 +445,22 @@ export const register: Register = (on, options) => {
     // The call's own line is written as it starts; the mod's internal tools are not shown.
     const id = String(e.tool_use_id ?? '') || tool + Math.random()
     const shown = !off && agentId && pane && !tool.startsWith('Subagent')
-    if (shown) later(() => append($, agentId, '\n' + callLine(e as unknown as Record<string, unknown>, pane), id))
+    if (shown) {
+      // What the agent said before the call comes first, as in Claude Code's own view. The step's
+      // reply may not be read yet: the line waits for it, but never longer than STEP_WAIT_MS.
+      later(agentId, async () => {
+        await pull($, agentId)
+        const step = held.get(agentId)?.step
+        if (step) {
+          await within($, STEP_WAIT_MS, step.done)
+          await pull($, agentId)
+        }
+        await append($, agentId, '\n' + callLine(e as unknown as Record<string, unknown>, pane), id)
+      })
+    }
     const result = await next(e)
     if (shown) {
-      later(async () => {
+      later(agentId, async () => {
         const rows = resultLines(tool, result as Record<string, any>)
         if (rows.length === 0) return
         // The log only grows: under its call while that is the last line, else named.
@@ -459,7 +483,7 @@ export const register: Register = (on, options) => {
       // A finished pane is a slot for the openings that wait.
       if (mine.pane) kick($)
     }
-    later(async () => {
+    later(agentId, async () => {
       // An agent the mod does not follow has nothing to show or to close.
       const pane = held.get(agentId)
       if (!pane) return
@@ -478,11 +502,19 @@ export const register: Register = (on, options) => {
 
   // What the agent says is read after each step of its loop, detached like the rest.
   on('turn.step', async function* ($, e, next) {
-    const result = yield* next(e)
     const agentId = e.agentId
-    if (!off && agentId && held.has(agentId)) later(() => pull($, agentId))
+    const pane = agentId ? held.get(agentId) : undefined
+    let end = () => {}
+    if (!off && pane) pane.step = { done: new Promise<void>(resolve => { end = resolve }), end }
+    try {
+      const result = yield* next(e)
+      if (!off && agentId && held.has(agentId)) later(agentId, () => pull($, agentId))
 
-    return result
+      return result
+    } finally {
+      if (pane?.step) pane.step = undefined
+      end()
+    }
   })
 
   // Awaited, since the mod's $ answers only until this hook returns. Panes close all at

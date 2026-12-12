@@ -21,6 +21,8 @@ const world = (
     messages: [] as Array<Record<string, unknown>>,
     asked: [] as unknown[],
     answer: undefined as undefined | ((e: any) => unknown),
+    // while set, a turn step ends only once it settles
+    stepGate: undefined as undefined | Promise<void>,
     // while set, osascript answers only once it settles
     gate: undefined as undefined | Promise<void>,
     // while set, writing the log of this agent answers only once it settles
@@ -54,6 +56,7 @@ const world = (
     return { value: seen.messages.slice(from) }
   })
   on('turn.step', async function* (_: unknown, e: any) {
+    if (seen.stepGate) await seen.stepGate
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
   })
   on('session.end', () => ({ sessionId: 's1' }))
@@ -1303,4 +1306,73 @@ test('the session end drops the waiting openings and leaves no files', async ($,
   expect(seen.logs.size).toBe(0)
   expect(splits(seen.runs).length).toBe(4)
   expect(rexCalls(seen.runs) - calls).toBeLessThanOrEqual(4)
+})
+
+test('a reply comes before the call it leads to, and the result sits directly under its call', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = () => ({ result: {}, text: '       4 totals.js\n' })
+  await spawn($, 'one')
+  let end = () => {}
+  seen.stepGate = new Promise<void>(resolve => { end = resolve })
+
+  // the call starts while its step is still being read, and the reply is not in the transcript yet
+  const stepping = step($, 'a1')
+  await settle()
+  await call($, { tool: 'Bash', command: 'wc -l totals.js' })
+  await clock.advance(0)
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
+  seen.messages.push(said('m1', "I'm running the line count now."))
+  seen.stepGate = undefined
+  end()
+  await stepping
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe("one\nhaiku-5-5\n\n⏺ I'm running the line count now.\n\n⏺ Bash(wc -l totals.js)\n  ⎿  4 totals.js\n")
+})
+
+test('a reply already in the transcript at the call is logged once, before the call', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.messages.push(said('m1', 'Looking.'))
+  await call($, { tool: 'Bash', command: 'ls' })
+  await clock.advance(0)
+  await step($, 'a1')
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Looking.\n\n⏺ Bash(ls)\n')
+})
+
+test('a call line waits for its step no longer than 1500 ms', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  seen.stepGate = new Promise<void>(() => {})
+
+  void step($, 'a1')
+  await settle()
+  await call($, { tool: 'Bash', command: 'ls' })
+  await clock.advance(1499)
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
+  await clock.advance(1)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Bash(ls)\n')
+})
+
+test('the indent a result shares is dropped, and indents within it are kept', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = () => ({ result: {}, text: '    a\n      b\n    c' })
+  await spawn($, 'one')
+
+  await call($, { tool: 'Bash', command: 'x' })
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toContain('  ⎿  a\n       b\n     c\n')
 })
