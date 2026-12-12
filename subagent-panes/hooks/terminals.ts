@@ -1,4 +1,4 @@
-import { choosePlace, type PanesPlace } from './layout'
+import { choosePlace, plan, type Cells, type PanesOpen, type PanesPlace, type PanesPlan } from './layout'
 
 // What the terminals need from the engine: a process run with the 3000 ms limit every
 // terminal call carries.
@@ -6,30 +6,18 @@ export type Sys = {
   run: (argv: string[], stdin?: string) => Promise<{ exitCode: number; stdout: string }>
 }
 
-// A terminal answers where the next pane goes, opens it, and closes it. Every method
-// swallows its failures: no place, no pane, or nothing.
+// A terminal answers where the next pane goes (the slot of a finished pane, the share of
+// the session's pane for the first, else half the largest open pane), opens it, and
+// closes it. Every method swallows its failures: no place, no pane, or nothing.
 export type Terminal = {
-  place: (open: string[]) => Promise<PanesPlace | undefined>
+  place: (req: PanesOpen) => Promise<PanesPlan | undefined>
   split: (place: PanesPlace, label: string, argv: string[]) => Promise<string | undefined>
   close: (pane: string) => Promise<void>
 }
 
-// A cell is about twice as tall as wide, so a pane is wide when width >= height * 2. A
-// pane narrower than 45 columns wraps every command, and one shorter than 10 rows shows nothing.
-const MIN = { cols: 45, rows: 10 }
+type Pane = { id: string; width: number; height: number }
 
-type Cells = { id: string; width: number; height: number }
-
-const fit = (pane: Cells) => {
-  const canRight = pane.width / 2 >= MIN.cols
-  const canBelow = pane.height / 2 >= MIN.rows
-  const isWide = pane.width >= pane.height * 2
-  const split = canRight && (isWide || !canBelow) ? 'right' : canBelow ? 'below' : undefined
-
-  return split && { anchor: pane.id, split: split as 'right' | 'below', area: pane.width * pane.height }
-}
-
-const parse = (stdout: string): Cells[] =>
+const parse = (stdout: string): Pane[] =>
   stdout
     .split('\n')
     .map(row => row.trim().split(/\s+/))
@@ -37,19 +25,15 @@ const parse = (stdout: string): Cells[] =>
     .map(cols => ({ id: String(cols[0]), width: Number(cols[1]), height: Number(cols[2]) }))
 
 const tmux = (sys: Sys, session: string): Terminal => ({
-  place: async open => {
+  place: async req => {
     try {
       const listed = await sys.run(['tmux', 'list-panes', '-t', session, '-F', '#{pane_id} #{pane_width} #{pane_height}'])
       if (listed.exitCode !== 0) return undefined
-      const panes = parse(listed.stdout)
-      // The first goes beside the session's pane, later ones beside the largest still open.
-      const here = panes.filter(p => open.includes(p.id))
-      const best = (here.length ? here : panes.filter(p => p.id === session))
-        .map(fit)
-        .filter((p): p is NonNullable<ReturnType<typeof fit>> => p !== undefined)
-        .sort((a, b) => b.area - a.area)[0]
+      const panes = new Map<string, Cells>()
+      for (const p of parse(listed.stdout)) panes.set(p.id, { c: p.width, r: p.height })
 
-      return best && { anchor: best.anchor, split: best.split }
+      // A cell is about twice as tall as wide.
+      return plan(panes, 2, session, req)
     } catch {
       return undefined
     }
@@ -57,7 +41,8 @@ const tmux = (sys: Sys, session: string): Terminal => ({
   split: async (place, _label, argv) => {
     try {
       const made = await sys.run([
-        'tmux', 'split-window', '-d', place.split === 'right' ? '-h' : '-v', '-t', place.anchor, '-P', '-F', '#{pane_id}', ...argv,
+        'tmux', 'split-window', '-d', place.split === 'right' ? '-h' : '-v', '-t', place.anchor,
+        ...(place.share ? ['-l', place.share + '%'] : []), '-P', '-F', '#{pane_id}', ...argv,
       ])
       const pane = made.stdout.trim()
 
@@ -96,13 +81,15 @@ const inSession = (id: string, body: string) =>
 // The session id is what follows the colon in ITERM_SESSION_ID (w0t0p0:GUID).
 const guid = (session: string) => session.slice(session.indexOf(':') + 1)
 
-// iTerm2 reports no cell sizes this way, so the answer is by count alone: the first pane
-// goes below the session, each later one beside the last pane opened.
+// iTerm2 reports no cell sizes this way, so the answer is by count alone: a finished pane's
+// slot first, else the first pane goes below the session and each later one beside the last
+// pane opened. It cannot size a pane.
 const iterm = (sys: Sys, session: string): Terminal => ({
-  place: async open => {
-    const last = open[open.length - 1]
+  place: async req => {
+    if (req.slots[0]) return { place: { anchor: req.slots[0], split: 'right' }, reuse: req.slots[0] }
+    const last = req.open[req.open.length - 1]
 
-    return { anchor: last ?? guid(session), split: last ? 'right' : 'below' }
+    return { place: { anchor: last ?? guid(session), split: last ? 'right' : 'below' } }
   },
   split: async (place, label, argv) => {
     const splitAt = async (anchor: string) => {
@@ -146,20 +133,28 @@ const rex = (sys: Sys, session: string): Terminal => {
   }
 
   return {
-    place: async open => {
+    place: async req => {
       const size = await call('block', 'call', '-b', session, 'size')
       const listed = await call('block', 'ls', '--json')
       const windowId = (listed?.blocks ?? []).find((b: any) => b.block_id === session)?.window_id
       if (!windowId) return undefined
 
-      return choosePlace(await call('window', 'inspect', windowId, '--json'), size, session, open)
+      return choosePlace(await call('window', 'inspect', windowId, '--json'), size, session, req)
     },
     split: async (place, label, argv) => {
       const made = await call(
         'split', '-b', place.anchor, '--split=' + place.split, '--label', label, '--focus=false', '--json', '--', ...argv,
       )
 
-      return (made?.block_ids ?? [])[0] || undefined
+      const pane: string | undefined = (made?.block_ids ?? [])[0] || undefined
+      // rex split ignores --ratio: the move sizes the new pane. If it fails the pane stays at half.
+      if (pane && place.share) {
+        await sys
+          .run(['rex', 'block', 'move', pane, place.split, session, '--ratio', String(place.share)])
+          .catch(() => undefined)
+      }
+
+      return pane
     },
     close: async pane => {
       await call('block', 'close', pane)

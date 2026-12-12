@@ -13,7 +13,13 @@ claude plugin install subagent-panes@claude-subagent-mods
 
 ## Terminals
 
-The mod looks for the innermost terminal first: tmux (`TMUX_PANE`), then iTerm2, then Rex (`REX_BLOCK`). In none of them it does nothing. tmux and iTerm2 split beside the session's pane, then beside the last pane opened. Rex splits the session's pane first, then the largest agent pane, along its longer side; a pane never gets smaller than 45 columns by 10 rows, or it does not open. Every terminal call is cut off after 3 seconds.
+The mod looks for the innermost terminal first: tmux (`TMUX_PANE`), then iTerm2, then Rex (`REX_BLOCK`). In none of them it does nothing. Panes keep to one stable area:
+
+- A new pane takes the place of a finished one (the oldest first): it splits that pane, which then closes at once. A failed pane is never reused.
+- With no agent pane open, the first takes 40% of the session's pane (Rex and tmux; iTerm2 cannot size panes): to the right if the pane is wide as drawn, else below. A pane never gets smaller than 45 columns by 10 rows, or it does not open.
+- Otherwise it splits the largest open agent pane in half, along its longer side. The session's pane is not split again while an agent pane is open, and focus never moves.
+
+Every terminal call is cut off after 3 seconds, and opening a pane after 4.
 
 ## What a pane shows
 
@@ -43,15 +49,9 @@ An input line stays at the bottom of the pane. What you enter is sent to the sub
 
 A pane closes 20 seconds after its subagent reports `completed` or `stopped`, and all remaining panes close when the session ends. A pane whose subagent `failed` is never closed by the mod: it stays for you to read and close. Logs live in `~/.cache/claude-subagent-panes/<session id>/` and are removed when the session ends (a failed pane's too).
 
-Changing the `panes` option reloads the mod; panes open at that moment are left for you to close.
+## Off switches and limits
 
-## Off switches
-
-Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`.
-
-## Not tested
-
-iTerm2 has only run against a fake, and tmux below 3.0 has not been tried.
+Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`. Changing the option reloads the mod; panes open at that moment are left for you to close. Not tested: iTerm2 has only run against a fake, and tmux below 3.0 has not been tried.
 
 ## Development and licence
 

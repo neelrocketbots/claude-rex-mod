@@ -33,6 +33,9 @@ type Pane = {
   // The uuid of the last message of the agent read, and the last text shown from it.
   after?: string
   lastText: string
+  // When the agent reported completed or stopped (a count): the pane is a slot the next pane may take, oldest first. A failed pane has none.
+  doneAt?: number
+  timer?: { cancel: () => void }
   // What the last thing written was (a tool call's id, or nothing): a result goes under its own call only while that call's line is still the last.
   tail: string
 }
@@ -137,6 +140,7 @@ const later = (fn: () => Promise<unknown>) => {
 let poller: { cancel: () => void } | undefined
 // Whether this module load has looked for files no pane of it tracks.
 let cleaned = false
+let finished = 0
 let busy = false
 
 const sysOf = ($: EngineInterface): Sys => ({
@@ -179,7 +183,11 @@ const removeFiles = async ($: EngineInterface, pane: Pane) => {
 const within = async <T,>($: EngineInterface, ms: number, wait: Promise<T>): Promise<T | undefined> => {
   let timer: { cancel: () => void } | undefined
   const late = new Promise<undefined>(resolve => {
-    timer = $.clock.after(ms, () => resolve(undefined))
+    try {
+      timer = $.clock.after(ms, () => resolve(undefined))
+    } catch {
+      // No clock: the wait is unbounded.
+    }
   })
   try {
     return await Promise.race([wait, late])
@@ -237,8 +245,13 @@ const open = async ($: EngineInterface, off: boolean, input: { agentId: string; 
     sys,
   )
   if (!terminal) return
-  const place = await terminal.place([...held.values()].map(p => p.pane))
-  if (!place || ctl.over) return
+  // A finished pane's slot is taken first, oldest first; the other panes are what is split otherwise.
+  const done = [...held.values()].filter(p => p.doneAt !== undefined).sort((a, b) => (a.doneAt ?? 0) - (b.doneAt ?? 0))
+  const plan = await terminal.place({
+    slots: done.map(p => p.pane),
+    open: [...held.values()].filter(p => p.doneAt === undefined).map(p => p.pane),
+  })
+  if (!plan || ctl.over) return
   const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
   const log = dir + '/' + input.agentId + '.log'
   const inbox = dir + '/' + input.agentId + '.in'
@@ -256,15 +269,28 @@ const open = async ($: EngineInterface, off: boolean, input: { agentId: string; 
   if (ctl.over) return
   const title = oneLine(input.title) || 'subagent'
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n')
-  const pane = await terminal.split(place, 'agent:' + title.slice(0, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, log, inbox])
+  const pane = await terminal.split(plan.place, 'agent:' + title.slice(0, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, log, inbox])
   if (!pane || ctl.over) {
     if (pane) await terminal.close(pane)
     await sys.run(['/bin/rm', '-f', log])
 
     return
   }
+  // The slot it took is closed at once, with its timer and files.
+  const old = plan.reuse ? [...held].find(([, p]) => p.pane === plan.reuse) : undefined
+  if (old) {
+    old[1].timer?.cancel()
+    held.delete(old[0])
+    reported.delete(old[0])
+    await terminal.close(old[1].pane)
+    await removeFiles($, old[1])
+  }
   held.set(input.agentId, { pane, log, inbox, terminal, handled: 0, root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '' })
-  poller ??= $.clock.every(POLL_MS, () => void poll($))
+  try {
+    poller ??= $.clock.every(POLL_MS, () => void poll($))
+  } catch {
+    // No clock: typing is not polled.
+  }
 }
 
 // Forgets the pane, closes it on the terminal and removes its files.
@@ -325,7 +351,11 @@ export const register: Register = (on, options) => {
     const agentId = e.agentId
     const status = e.status
     // Only an agent with a pane has a status to remember.
-    if (held.has(agentId)) reported.set(agentId, status)
+    const mine = held.get(agentId)
+    if (mine) {
+      reported.set(agentId, status)
+      if (status !== 'failed') mine.doneAt = ++finished
+    }
     later(async () => {
       // An agent with no pane has nothing to show or to close.
       const pane = held.get(agentId)
@@ -335,7 +365,7 @@ export const register: Register = (on, options) => {
       const same = pane.lastText !== '' && pane.lastText === String(e.text ?? '').trim()
       await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same ? '' : '\n\n' + clip(String(e.text ?? ''))))
       // Left open long enough to read, then closed. A failed one is left for the person.
-      if (status !== 'failed') $.clock.after(CLOSE_AFTER_MS, () => void closeAgent($, agentId).catch(() => undefined))
+      if (status !== 'failed') pane.timer = $.clock.after(CLOSE_AFTER_MS, () => void closeAgent($, agentId).catch(() => undefined))
     })
 
     return report

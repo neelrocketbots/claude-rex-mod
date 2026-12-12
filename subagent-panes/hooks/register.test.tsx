@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-type Mode = { hangOn?: string; noRoot?: boolean; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
+type Mode = { moveFails?: boolean; hangOn?: string; noRoot?: boolean; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -99,6 +99,7 @@ const world = (
     }
     if (argv[0] !== 'rex') return ok()
     if (mode.broken || (mode.gone && argv[2] === 'close')) return { value: { exitCode: 1, stdout: '', stderr: 'no such block' } }
+    if (mode.moveFails && argv[1] === 'block' && argv[2] === 'move') return { value: { exitCode: 1, stdout: '', stderr: 'cannot move' } }
     let out: unknown = null
     // the session's own pane shrinks as the window is split
     if (argv[1] === 'block' && argv[2] === 'call') {
@@ -160,7 +161,7 @@ test('in tmux, the pane is split beside the session pane with tmux alone', async
 
   expect(runs[0]).toEqual(['tmux', 'list-panes', '-t', '%1', '-F', '#{pane_id} #{pane_width} #{pane_height}'])
   const split = runs.find(argv => argv[1] === 'split-window')
-  expect(split?.slice(0, 9)).toEqual(['tmux', 'split-window', '-d', '-h', '-t', '%1', '-P', '-F', '#{pane_id}'])
+  expect(split?.slice(0, 11)).toEqual(['tmux', 'split-window', '-d', '-h', '-t', '%1', '-l', '40%', '-P', '-F', '#{pane_id}'])
   expect(split?.slice(-4)).toContain(LOG)
   expect(runs.some(argv => argv[0] === 'rex')).toBe(false)
 })
@@ -264,7 +265,7 @@ test('Rex, a pane too small to split is left alone and no pane is opened', async
 })
 
 test('Rex, a pane that is not wide, whose half width fits and half height does not, splits right', async ($, on) => {
-  const { runs } = world(on, REX, { columns: 90, rows: 19, cell_width_px: 8, cell_height_px: 40 })
+  const { runs } = world(on, REX, { columns: 120, rows: 24, cell_width_px: 8, cell_height_px: 40 })
   await spawn($, 'one')
   expect(splits(runs)).toEqual(['block:me --split=right'])
 })
@@ -305,8 +306,8 @@ test('tmux, a later pane goes beside the largest open agent pane', async ($, on)
   await spawn($, 'one')
   await spawn($, 'two')
 
-  // the first made %2; the second goes beside it (80x50: wide enough to split below), never the unrelated %9
-  expect(runs.filter(argv => argv[1] === 'split-window').map(argv => argv.slice(2, 6).join(' '))).toEqual(['-d -h -t %1', '-d -v -t %2'])
+  // the first takes 40% of the session's pane (100x50: 40 columns is too few, so below); the second splits it, never the session's pane or the unrelated %9
+  expect(runs.filter(argv => argv[1] === 'split-window').map(argv => argv.slice(2, 6).join(' '))).toEqual(['-d -v -t %1', '-d -v -t %2'])
 })
 
 test('tmux failing opens no pane', async ($, on) => {
@@ -878,4 +879,120 @@ test('a log line is cut on a whole character', async ($, on) => {
   await clock.advance(1000)
 
   expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('> ' + '😀'.repeat(237) + '…')
+})
+
+const move = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[2] === 'move').map(argv => argv.slice(3).join(' '))
+
+test('Rex, the first pane takes 40% of the session pane: the split is then moved to that ratio, and later panes are not', async ($, on) => {
+  const { runs } = world(on, REX)
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  expect(move(runs)).toEqual(['block:n1 right block:me --ratio 40'])
+})
+
+test('Rex, a move that fails keeps the pane at half', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, undefined, { moveFails: true })
+
+  await spawn($, 'one')
+  await report($, 'a1', 'completed', 'done')
+  await clock.advance(0)
+
+  expect(move(seen.runs).length).toBe(1)
+  expect(seen.logs.get(LOG)).toContain('✓ completed')
+})
+
+test('tmux, the first pane takes 40% and the next ones half', async ($, on) => {
+  const { runs } = world(on, TMUX, undefined, { tmuxPanes: '%1 100 50\n%2 100 50\n' })
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+
+  const splitsOf = runs.filter(argv => argv[1] === 'split-window')
+  expect(splitsOf[0]?.slice(6, 8)).toEqual(['-l', '40%'])
+  expect(splitsOf[1]?.slice(6, 8)).not.toEqual(['-l', '40%'])
+})
+
+test('a subagent after a finished one takes its slot: the pane is split, then closed at once, and no timer closes it again', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs, logs } = world(on, REX)
+
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await clock.advance(5000)
+  await spawn($, 'two')
+
+  expect(splits(runs)).toEqual(['block:me --split=right', 'block:n1 --split=right'])
+  expect(closed(runs, 'rex block close block:n1')).toBe(1)
+  expect(logs.has(LOG)).toBe(false)
+  expect(logs.has(DIR + 'a2.log')).toBe(true)
+  await clock.advance(20000)
+  expect(closed(runs, 'rex block close block:n1')).toBe(1)
+  expect(closed(runs, 'rex block close block:n2')).toBe(0)
+})
+
+test('the oldest finished pane is taken first, a stopped one counts, and a running pane is never closed', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs } = world(on, REX)
+
+  for (const name of ['one', 'two', 'three']) await spawn($, name)
+  await report($, 'a2', 'stopped')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await spawn($, 'four')
+  await spawn($, 'five')
+
+  // a2 finished first: its pane (n2) goes first, then a1's (n1); a3's (n3) keeps running
+  expect(splits(runs).slice(3).map(s => s.split(' ')[0])).toEqual(['block:n2', 'block:n1'])
+  expect(closed(runs, 'rex block close block:n2')).toBe(1)
+  expect(closed(runs, 'rex block close block:n1')).toBe(1)
+  expect(closed(runs, 'rex block close block:n3')).toBe(0)
+})
+
+test('a failed pane is never reused or closed: the next pane splits the agent area, not the session pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs } = world(on, REX)
+
+  await spawn($, 'one')
+  await report($, 'a1', 'failed')
+  await clock.advance(0)
+  await spawn($, 'two')
+  await clock.advance(60000)
+
+  expect(splits(runs)).toEqual(['block:me --split=right', 'block:n1 --split=right'])
+  expect(closed(runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('tmux, a slot is split and killed', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs } = world(on, TMUX, undefined, { tmuxPanes: '%1 100 50\n%2 100 50\n' })
+
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await spawn($, 'two')
+
+  const second = runs.filter(argv => argv[1] === 'split-window')[1]
+  expect(second?.slice(2, 6)).toEqual(['-d', '-h', '-t', '%2'])
+  expect(closed(runs, 'tmux kill-pane -t %2')).toBe(1)
+})
+
+test('iTerm2, a slot is split and closed, with no size asked for', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs } = world(on, ITERM)
+
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await spawn($, 'two')
+
+  const scripts = runs.filter(argv => argv[0] === '/usr/bin/osascript').map(argv => argv[2] as string)
+  expect(scripts[1]).toContain('unique id of target is "GUID-2"')
+  expect(scripts[1]).toContain('split vertically')
+  expect(scripts[2]).toContain('unique id of target is "GUID-2"')
+  expect(scripts[2]).toContain('close target')
+  expect(scripts.some(script => script.includes('ratio') || script.includes('size'))).toBe(false)
 })
