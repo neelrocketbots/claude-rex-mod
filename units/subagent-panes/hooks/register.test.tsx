@@ -29,7 +29,7 @@ const host = (
   on: any,
   rexBlock: string | undefined,
   size = { columns: 200, rows: 50, cell_width_px: 8, cell_height_px: 16 },
-  mode: { broken?: boolean; gone?: boolean; off?: boolean } = {},
+  mode: { broken?: boolean; gone?: boolean; off?: boolean; noHome?: boolean; throws?: boolean } = {},
 ): Fake => {
   const fake: Fake = { runs: [], logs: new Map() }
   let made = 0
@@ -49,7 +49,7 @@ const host = (
   const find = (node: any, block: string): any =>
     node.block_id === block ? node.rect : node.split ? find(node.split.before, block) ?? find(node.split.after, block) : undefined
   on('env.get', (_: unknown, e: any) => ({
-    value: e.name === 'REX_BLOCK' ? rexBlock : e.name === 'HOME' ? '/home/u' : e.name === 'SUBAGENT_PANES' && mode.off ? 'off' : undefined,
+    value: e.name === 'REX_BLOCK' ? rexBlock : e.name === 'HOME' ? (mode.noHome ? '' : '/home/u') : e.name === 'SUBAGENT_PANES' && mode.off ? 'off' : undefined,
   }))
   on('session.id', () => ({ value: 's1' }))
   on('fs.write', (_: unknown, e: any) => {
@@ -60,6 +60,7 @@ const host = (
   on('process.run', (_: unknown, e: any) => {
     const argv: string[] = [...e.argv]
     fake.runs.push(argv)
+    if (mode.throws) throw new Error('host down')
     if (argv[0] === '/bin/rm') fake.logs.delete(argv[2] as string)
     if (argv[0] === '/bin/sh') {
       const path = String(argv.at(-1))
@@ -97,10 +98,12 @@ const spawn = ($: any, description: string) => $.agent.spawn({ prompt: 'x', desc
 const LOG = '/home/u/.cache/claude-subagent-panes/s1/a1.log'
 
 test('in Rex, a subagent gets a pane beside the session and its calls are logged there', { plugins: [caller] }, async ($, on) => {
+  const clock = mock.clock(on)
   const { runs, logs } = host(on, 'block:me')
 
   await spawn($, 'Review totals.js')
   await $.tool.call({ tool: 'Bash', command: 'node --test', agentId: 'a1' })
+  await clock.advance(0)
 
   const split = runs.find(argv => argv[0] === 'rex' && argv[1] === 'split')
   expect(split?.join(' ')).toContain('-b block:me --split=right')
@@ -195,6 +198,7 @@ test('a pane closes 20 s after the report, with its log', { plugins: [caller] },
 
   await spawn($, 'one')
   await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', status: 'completed', text: 'All good.' } as never)
+  await clock.advance(0)
 
   expect(logs.get(LOG)).toBe('one\nhaiku-5-5\n\n\n✓ completed\n\nAll good.\n')
   expect(runs.some(argv => argv.join(' ') === 'rex block close block:n1')).toBe(false)
@@ -208,11 +212,12 @@ test('a pane closes 20 s after the report, with its log', { plugins: [caller] },
 })
 
 test('a failed agent is marked failed in its pane', async ($, on) => {
-  mock.clock(on)
+  const clock = mock.clock(on)
   const { logs } = host(on, 'block:me')
 
   await spawn($, 'one')
   await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', status: 'failed', text: 'Out of turns.' } as never)
+  await clock.advance(0)
 
   expect(logs.get(LOG)).toContain('✗ failed\n\nOut of turns.')
 })
@@ -258,4 +263,34 @@ test("another unit's hook on panes.close that answers undefined keeps the pane",
   expect(runs.some(argv => argv.slice(0, 3).join(' ') === 'rex block close')).toBe(false)
   expect(logs.has(LOG)).toBe(true)
   expect((await call($, 'list')).length).toBe(1)
+})
+
+test('a pane that is not wide, whose half width fits and half height does not, splits right', async ($, on) => {
+  const { runs } = host(on, 'block:me', { columns: 90, rows: 19, cell_width_px: 8, cell_height_px: 40 })
+
+  await spawn($, 'one')
+
+  expect(splits(runs)).toEqual(['block:me --split=right'])
+})
+
+test('with HOME unset or empty, no pane is opened', async ($, on) => {
+  const { runs } = host(on, 'block:me', undefined, { noHome: true })
+
+  await spawn($, 'one')
+
+  expect(splits(runs)).toEqual([])
+})
+
+test('a failing append and a failing open leave the observed answers intact', async ($, on) => {
+  const clock = mock.clock(on)
+  host(on, 'block:me', undefined, { throws: true })
+
+  const started = await spawn($, 'one')
+  const call = await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  const report = await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', status: 'completed', text: 'done' } as never)
+  await clock.advance(20000)
+
+  expect(started.agentId).toBe('a1')
+  expect(call).toBeTruthy()
+  expect(report.text).toBe('done')
 })

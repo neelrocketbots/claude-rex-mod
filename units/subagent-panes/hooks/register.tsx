@@ -20,6 +20,12 @@ const line = (e: Record<string, unknown>) => {
 const held = new Map<string, PanesPane>()
 // Spawns arrive together: placing one pane at a time lets each see the last.
 let placing: Promise<unknown> = Promise.resolve()
+// The unit's work on observed calls (log lines, the timer): one chain keeps the lines in
+// order, and nothing waits for it, so what the unit observes is never held up or failed.
+let work: Promise<unknown> = Promise.resolve()
+const later = (fn: () => Promise<unknown>) => {
+  work = work.then(fn).catch(() => undefined)
+}
 
 // What a noun body reaches, handed in as closures over `beneath`: a noun's methods have
 // no `$`, and cannot call the noun's own events. What chains several of them (opening,
@@ -89,12 +95,13 @@ const panesOf = (reach: Reach) => {
 // Opens the pane for a new agent: the host answers where, the log is written, the host
 // splits, and the pane is tracked. No place or no pane back: nothing is tracked.
 const open = async ($: EngineInterface, input: { agentId: string; title: string; model: string }) => {
-  if ((await $.env.get('SUBAGENT_PANES')) === 'off' || (await $.panes.list()).some(p => p.agentId === input.agentId))
+  const home = await $.env.get('HOME')
+  if (!home || (await $.env.get('SUBAGENT_PANES')) === 'off' || (await $.panes.list()).some(p => p.agentId === input.agentId))
     return
   const { place } = await $.panes.host({ do: 'place', open: (await $.panes.list()).map(p => p.pane) })
   // No room, or no terminal: the list pane, if installed, still shows the agent.
   if (!place) return
-  const dir = ((await $.env.get('HOME')) ?? '') + '/.cache/claude-subagent-panes/' + (await $.session.id())
+  const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
   const log = dir + '/' + input.agentId + '.log'
   await $.process.run(['/bin/mkdir', '-p', dir])
   await $.fs.write(log, input.title + '\n' + short(input.model) + '\n\n')
@@ -145,10 +152,9 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const result = await next(e)
-    if (e.agentId)
-      await $.panes
-        .append({ agentId: e.agentId, text: '→ ' + line(e as unknown as Record<string, unknown>) })
-        .catch(() => undefined)
+    const agentId = e.agentId
+    const text = '→ ' + line(e as unknown as Record<string, unknown>)
+    if (agentId) later(() => $.panes.append({ agentId, text }))
 
     return result
   })
@@ -157,11 +163,14 @@ export const register: Register = on => {
     const report = await next(e)
     const agentId = e.agentId
     const status = e.status
-    await $.panes
-      .append({ agentId, text: '\n' + (status === 'completed' ? '✓ ' : '✗ ') + status + '\n\n' + e.text })
-      .catch(() => undefined)
-    // Left open long enough to read, then closed with its log.
-    $.clock.after(CLOSE_AFTER_MS, () => void closeAgent($, agentId, status).catch(() => undefined))
+    const text = '\n' + (status === 'completed' ? '✓ ' : '✗ ') + status + '\n\n' + e.text
+    later(async () => {
+      // An agent with no pane has nothing to show or to close.
+      if (!(await $.panes.list()).some(p => p.agentId === agentId)) return
+      await $.panes.append({ agentId, text })
+      // Left open long enough to read, then closed with its log.
+      await Promise.resolve($.clock.after(CLOSE_AFTER_MS, () => void closeAgent($, agentId, status).catch(() => undefined)))
+    })
 
     return report
   })
