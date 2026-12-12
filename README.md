@@ -1,6 +1,6 @@
 # subagent-panes
 
-A Claude Code mod that opens a terminal pane for each subagent. The pane follows the subagent's log: a header with its description and model, each tool call as it happens, then its status and report.
+A Claude Code mod that opens a terminal pane for each subagent, laid out like Claude Code's own view of one.
 
 ![A terminal pane following a subagent](docs/images/panes.png)
 
@@ -13,18 +13,31 @@ claude plugin install subagent-panes@claude-subagent-mods
 
 ## Terminals
 
-The mod looks for the innermost terminal first: tmux (`TMUX_PANE`), then iTerm2, then Rex (`REX_BLOCK`). In none of them it does nothing.
+The mod looks for the innermost terminal first: tmux (`TMUX_PANE`), then iTerm2, then Rex (`REX_BLOCK`). In none of them it does nothing. tmux and iTerm2 split beside the session's pane, then beside the last pane opened. Rex splits the session's pane first, then the largest agent pane, along its longer side; a pane never gets smaller than 45 columns by 10 rows, or it does not open. Every terminal call is cut off after 3 seconds.
 
-- tmux and iTerm2 split beside the session's pane, then beside the last pane they opened.
-- Rex splits the session's pane first, then the largest agent pane, along its longer side as drawn. A pane never gets smaller than 45 columns by 10 rows: if it would, no pane opens.
+## What a pane shows
 
-Every call to a terminal is cut off after 3 seconds, so a stuck terminal cannot hold a spawn.
+Its replies, each tool call with the start of its result, lines you typed, and the status:
+
+```
+Inspect coupon.js
+haiku-5-5
+
+⏺ I'm counting the lines in coupon.js first.
+
+⏺ Bash(wc -l coupon.js)
+  ⎿  16 coupon.js
+
+> stop after this file
+
+✓ completed
+
+coupon.js has 16 lines.
+```
 
 ## Typing into a pane
 
-The pane is a small viewer: the log scrolls above, and an input line stays at the bottom. The log shows each tool call, what the subagent says (its replies, trimmed to a dozen lines), and the status. A line you enter is sent to the subagent as a message and shows as `you: ...`, followed by `(not delivered)` if it did not arrive, for instance because the subagent had finished. Once the subagent reports, the input locks.
-
-The viewer needs `perl` (any macOS or Linux has it). Without perl the pane only follows the log and cannot be typed into.
+An input line stays at the bottom of the pane. What you enter is sent to the subagent as a message and shows as `> ...`, with `(not delivered)` under it if it did not arrive. Once the subagent reports, the input locks. Typing needs `perl`; without it the pane only follows the log.
 
 ## When panes close
 
@@ -32,24 +45,12 @@ A pane closes 20 seconds after its subagent reports `completed` or `stopped`, an
 
 ## Off switches
 
-Either one turns the mod off:
-
-- the `panes` option, `on` (default) or `off`
-- the environment variable `SUBAGENT_PANES=off`
+Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`.
 
 ## Not tested
 
-- iTerm2 has only run against a fake, never a real iTerm2.
-- tmux below 3.0 has not been tried.
+iTerm2 has only run against a fake, and tmux below 3.0 has not been tried.
 
-## Development
+## Development and licence
 
-```
-bash scripts/check.sh
-```
-
-This validates and tests the mod. CI runs it on macOS.
-
-## Licence
-
-Apache-2.0. See `LICENSE`.
+`bash scripts/check.sh` validates and tests the mod (CI runs it on macOS). Apache-2.0, see `LICENSE`.

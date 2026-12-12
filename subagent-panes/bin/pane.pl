@@ -8,7 +8,7 @@ $| = 1; binmode(STDOUT); binmode(STDIN);
 my $tty = -t STDIN;
 system('stty', '-echo', '-icanon', '-isig', 'min', '0', 'time', '0') if $tty;
 my ($R, $C) = (24, 80);
-my ($buf, $state, $resized, $used, $n) = ('', 'live', 1, 0, 0);   # state: live | done | gone
+my ($buf, $state, $resized, $used, $n, $res) = ('', 'live', 1, 0, 0, 0);   # state: live | done | gone
 my ($fh, $part, @seen) = (undef, '');
 $SIG{WINCH} = sub { $resized = 1 };
 sub leave { print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
@@ -23,15 +23,20 @@ sub input {
   else { my $t = decode('UTF-8', $buf, Encode::FB_DEFAULT); $t = substr($t, -($C - 3)) if length($t) > $C - 3; $line = "\e[36m\xe2\x80\xba\e[0m " . encode('UTF-8', $t) }
   print "\e[" . ($R - 1) . ";1H\e[2K$rule\e[$R;1H\e[2K$line";
 }
-sub frame { size(); print "\e[r\e[2J\e[1;" . ($R - 2) . "r"; ($used, $n) = (0, 0); show($_) for @seen; input() }
+sub frame { size(); print "\e[r\e[H\e[J\e[1;" . ($R - 2) . "r"; ($used, $n, $res) = (0, 0, 0); show($_) for @seen; input() }
 sub paint {
   my ($l) = @_; $n++;
   return "\e[1m$l\e[0m" if $n == 1;
   return "\e[2m$l\e[0m" if $n == 2;
-  return "\e[33m\xe2\x86\x92\e[0m$1" if $l =~ /^\xe2\x86\x92(.*)/;
+  my $was = $res; $res = 0;
+  if ($l =~ /^\xe2\x8f\xba ([\w-]+)(\(.*|)$/) { return "\e[32m\xe2\x8f\xba\e[0m \e[1m$1\e[0m$2" }
+  return "\e[97m\xe2\x8f\xba\e[0m " . substr($l, 4) if $l =~ /^\xe2\x8f\xba /;
+  if ($l =~ /^  \xe2\x8e\xbf  Error/) { $res = 1; return "\e[31m$l\e[0m" }
+  if ($l =~ /^  \xe2\x8e\xbf/) { $res = 1; return "\e[2m$l\e[0m" }
+  if ($was and $l =~ /^     \S/) { $res = 1; return "\e[2m$l\e[0m" }
   if ($l =~ /^\xe2\x9c\x93/) { $state = 'done'; return "\e[32m$l\e[0m" }
   if ($l =~ /^\xe2\x9c\x97/) { $state = 'done'; return "\e[31m$l\e[0m" }
-  return "\e[36myou\e[0m\e[2m \xe2\x80\xba\e[0m $1" if $l =~ /^you: (.*)/;
+  return "\e[36m$l\e[0m" if $l =~ /^> /;
   return "\e[2m$l\e[0m" if $l =~ /^\s+\(/;
   return $l;
 }

@@ -28,15 +28,43 @@ type Pane = {
   // The uuid of the last message of the agent read, and the last text shown from it.
   after?: string
   lastText: string
+  // What the last thing written was (a tool call's id, or nothing): a result goes under its own call only while that call's line is still the last.
+  tail: string
 }
 
 const short = (model?: string) => (model ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
 
-// One line for a tool call: the tool and the argument a person would look for.
-const line = (e: Record<string, unknown>, pane: Pick<Pane, 'root' | 'home'>) => {
-  const arg = e.command ?? e.file_path ?? e.pattern ?? e.description ?? e.url ?? e.query ?? ''
+const MAX_SUMMARY = 80
+const MAX_RESULT_LINES = 3
+// What a call carries beside the tool's own arguments.
+const ENVELOPE = new Set(['tool', 'tool_use_id', 'agentId', 'parentAgentId', 'consent'])
 
-  return (String(e.tool) + ' ' + shorten(String(arg).replace(/\s+/g, ' '), pane)).trim().slice(0, 120)
+// What a tool call is shown as: Tool(summary), the summary being what a person would look for.
+const callLine = (e: Record<string, unknown>, pane: Pick<Pane, 'root' | 'home'>) => {
+  const tool = String(e.tool)
+  const first = Object.entries(e).find(([key, value]) => !ENVELOPE.has(key) && typeof value === 'string')?.[1]
+  const arg =
+    tool === 'Bash' ? e.command
+    : ['Read', 'Edit', 'Write', 'NotebookEdit'].includes(tool) ? (e.file_path ?? e.notebook_path ?? first)
+    : tool === 'Grep' || tool === 'Glob' ? (e.pattern ?? first)
+    : first
+  const summary = shorten(String(arg ?? '').replace(/\s+/g, ' ').trim(), pane)
+
+  return '⏺ ' + tool + (summary ? '(' + (summary.length > MAX_SUMMARY ? summary.slice(0, MAX_SUMMARY - 1) + '…' : summary) + ')' : '')
+}
+
+// What a call answered, as the lines under it: up to three, then how many more.
+const resultLines = (tool: string, result: Record<string, any> | undefined): string[] => {
+  if (!result) return []
+  const text = typeof result.deny === 'string' ? result.deny : String(result.text ?? '')
+  const rows = text.replace(/\r/g, '').split('\n').map(row => row.trimEnd())
+  while (rows.length && rows[rows.length - 1] === '') rows.pop()
+  while (rows.length && rows[0] === '') rows.shift()
+  if (typeof result.deny === 'string' || result.isError) return ['Error: ' + (rows[0] ?? '')]
+  if (rows.length === 0) return []
+  if (tool === 'Read') return ['Read ' + (result.result?.file?.numLines ?? rows.length) + ' lines']
+
+  return [...rows.slice(0, MAX_RESULT_LINES), ...(rows.length > MAX_RESULT_LINES ? ['… +' + (rows.length - MAX_RESULT_LINES) + ' lines'] : [])]
 }
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -51,9 +79,6 @@ export const shorten = (text: string, dirs: { root: string; home: string }) => {
 }
 
 const cap = (text: string) => (text.length > MAX_LINE ? text.slice(0, MAX_LINE - 1) + '…' : text)
-
-// A model's line must not pass for one of the viewer's own: it keys on the first characters.
-const plain = (text: string) => (/^(✓|✗|→|you: )/.test(text) ? ' ' + text : text)
 
 // What a subagent said, kept to a few lines: one blank line at most between others.
 const clip = (text: string) => {
@@ -71,7 +96,7 @@ const clip = (text: string) => {
     cut = true
   }
 
-  return (cut ? out + '…' : out).split('\n').map(row => plain(cap(row))).join('\n')
+  return (cut ? out + '…' : out).split('\n').map(cap).join('\n')
 }
 
 // Module state: a reload forgets the panes that are open, which then stay until closed by hand.
@@ -93,9 +118,10 @@ const sysOf = ($: EngineInterface): Sys => ({
   run: (argv, stdin) => $.process.run(argv, stdin === undefined ? LIMIT : { stdin, ...LIMIT }),
 })
 
-const append = async ($: EngineInterface, agentId: string, text: string) => {
+const append = async ($: EngineInterface, agentId: string, text: string, tail = '') => {
   const pane = held.get(agentId)
   if (!pane) return
+  pane.tail = tail
   const capped = text.split('\n').map(cap).join('\n')
   await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], capped + '\n').catch(() => undefined)
 }
@@ -114,7 +140,8 @@ const pull = async ($: EngineInterface, agentId: string) => {
     const text = clip(message.text ?? '')
     if (!text) continue
     pane.lastText = message.text.trim()
-    said.push(text)
+    // A block: a blank line, then ⏺ and the text, its further lines indented under it.
+    said.push('\n⏺ ' + text.split('\n').map(row => (row ? '  ' + row : row)).join('\n').slice(2))
   }
   if (said.length) await append($, agentId, said.join('\n'))
 }
@@ -140,11 +167,11 @@ const poll = async ($: EngineInterface) => {
       for (const typed of fresh) {
         if (typed.trim() === '') continue
         if (reported.has(agentId)) {
-          await append($, agentId, 'you: ' + typed + '\n  (not delivered: the subagent had finished)')
+          await append($, agentId, '\n> ' + typed + '\n  (not delivered: the subagent had finished)')
           continue
         }
         const sent = await $.session.send({ to: { agentId }, text: typed }).catch(() => undefined)
-        await append($, agentId, 'you: ' + typed + (sent?.isDelivered ? '' : '\n  (not delivered)'))
+        await append($, agentId, '\n> ' + typed + (sent?.isDelivered ? '' : '\n  (not delivered)'))
       }
     }
   } catch {
@@ -180,14 +207,14 @@ const open = async ($: EngineInterface, off: boolean, input: { agentId: string; 
   const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
   const script = env.CLAUDE_PLUGIN_ROOT ? env.CLAUDE_PLUGIN_ROOT + '/bin/pane.pl' : ''
   await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
-  await $.fs.write(log, input.title + '\n' + short(input.model) + '\n\n')
+  await $.fs.write(log, input.title + '\n' + short(input.model) + '\n')
   const pane = await terminal.split(place, 'agent:' + input.title.slice(0, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, log, inbox])
   if (!pane) {
     await sys.run(['/bin/rm', '-f', log])
 
     return
   }
-  held.set(input.agentId, { pane, log, inbox, terminal, handled: 0, root: await $.session.cwd().catch(() => ''), home, lastText: '' })
+  held.set(input.agentId, { pane, log, inbox, terminal, handled: 0, root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '' })
   poller ??= $.clock.every(POLL_MS, () => void poll($))
 }
 
@@ -221,12 +248,22 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', async ($, e, next) => {
-    const result = await next(e)
     const agentId = e.agentId
+    const tool = String(e.tool)
     const pane = agentId ? held.get(agentId) : undefined
-    if (!off && agentId && pane) {
-      const text = '→ ' + line(e as unknown as Record<string, unknown>, pane)
-      later(() => append($, agentId, text))
+    // The call's own line is written as it starts; the mod's internal tools are not shown.
+    const id = String(e.tool_use_id ?? '') || tool + Math.random()
+    const shown = !off && agentId && pane && !tool.startsWith('Subagent')
+    if (shown) later(() => append($, agentId, '\n' + callLine(e as unknown as Record<string, unknown>, pane), id))
+    const result = await next(e)
+    if (shown) {
+      later(async () => {
+        const rows = resultLines(tool, result as Record<string, any>)
+        if (rows.length === 0) return
+        // The log only grows: under its call while that is the last line, else named.
+        if (held.get(agentId)?.tail === id) await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' : '     ') + row).join('\n'), id)
+        else await append($, agentId, '  ⎿  ' + tool + ': ' + (rows[0] ?? ''))
+      })
     }
 
     return result

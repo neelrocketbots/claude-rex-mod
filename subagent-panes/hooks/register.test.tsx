@@ -20,6 +20,7 @@ const world = (
     // what the subagent's transcript holds, oldest first
     messages: [] as Array<Record<string, unknown>>,
     asked: [] as unknown[],
+    answer: undefined as undefined | ((e: any) => unknown),
     down: false,
   }
   let made = 0
@@ -114,7 +115,7 @@ const world = (
   })
   let agents = 0
   on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a' + ++agents }))
-  on('tool.call', () => ({ result: {} }))
+  on('tool.call', (_: unknown, e: any) => seen.answer?.(e) ?? { result: {} })
   on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
 
   return seen
@@ -147,7 +148,7 @@ test('in Rex, a subagent gets a pane beside the session and its calls are logged
     'rex', 'split', '-b', 'block:me', '--split=right', '--label', 'agent:Review totals.js', '--focus=false', '--json', '--', '/bin/sh',
   ])
   expect(split?.slice(-4)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX])
-  expect(logs.get(LOG)).toBe('Review totals.js\nhaiku-5-5\n\n→ Bash node --test\n')
+  expect(logs.get(LOG)).toBe('Review totals.js\nhaiku-5-5\n\n⏺ Bash(node --test)\n')
 })
 
 test('in tmux, the pane is split beside the session pane with tmux alone', async ($, on) => {
@@ -320,7 +321,7 @@ test('tool calls and the report reach the log, and a completed pane closes 20 s 
   await report($, 'a1', 'completed', 'All good.')
   await clock.advance(0)
 
-  expect(logs.get(LOG)).toBe('one\nhaiku-5-5\n\n\n✓ completed\n\nAll good.\n')
+  expect(logs.get(LOG)).toBe('one\nhaiku-5-5\n\n✓ completed\n\nAll good.\n')
   await clock.advance(19000)
   expect(closed(runs, 'rex block close block:n1')).toBe(0)
   await clock.advance(1000)
@@ -492,7 +493,7 @@ test('without the mod folder the script path is empty, so the pane tails', async
   expect(argv.slice(-3)).toEqual(['', LOG, INBOX])
 })
 
-test('a line typed in a pane is sent once to that subagent and shown once as you: ...', async ($, on) => {
+test('a line typed in a pane is sent once to that subagent and shown once as > ...', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
@@ -503,8 +504,8 @@ test('a line typed in a pane is sent once to that subagent and shown once as you
   await clock.advance(1000)
 
   expect(seen.sent).toEqual([{ to: 'a2', text: 'stop after this file' }])
-  expect(seen.logs.get(DIR + 'a2.log')).toBe('two\nhaiku-5-5\n\nyou: stop after this file\n')
-  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n')
+  expect(seen.logs.get(DIR + 'a2.log')).toBe('two\nhaiku-5-5\n\n> stop after this file\n')
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
   seen.inboxes.set(DIR + 'a2.in', 'stop after this file\nthen the next\n')
   await clock.advance(1000)
   expect(seen.sent.map(s => s.text)).toEqual(['stop after this file', 'then the next'])
@@ -520,7 +521,7 @@ test('an empty typed line sends nothing, and a pane with no inbox is left alone'
   await clock.advance(1000)
 
   expect(seen.sent).toEqual([])
-  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n')
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
 })
 
 test('a line typed after the subagent reported sends nothing and says so in the pane', async ($, on) => {
@@ -533,7 +534,7 @@ test('a line typed after the subagent reported sends nothing and says so in the 
   await clock.advance(1000)
 
   expect(seen.sent).toEqual([])
-  expect(seen.logs.get(LOG)).toContain('you: one more thing\n  (not delivered: the subagent had finished)')
+  expect(seen.logs.get(LOG)).toContain('> one more thing\n  (not delivered: the subagent had finished)')
 })
 
 test('a message the engine does not deliver is reported in the pane', async ($, on) => {
@@ -544,7 +545,7 @@ test('a message the engine does not deliver is reported in the pane', async ($, 
   seen.inboxes.set(INBOX, 'hello\n')
   await clock.advance(1000)
 
-  expect(seen.logs.get(LOG)).toContain('you: hello\n  (not delivered)\n')
+  expect(seen.logs.get(LOG)).toContain('> hello\n  (not delivered)\n')
 })
 
 test('the inbox goes with the pane', async ($, on) => {
@@ -579,7 +580,7 @@ test('what the subagent says reaches the log once, as plain lines; user, tool-re
   await step($, 'a1')
   await clock.advance(0)
 
-  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\nReading the file.\n\nThen the tests.\nSecond thought.\n')
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Reading the file.\n\n  Then the tests.\n\n⏺ Second thought.\n')
   // the first read takes the transcript, later ones go on from the last row seen
   expect(seen.asked).toEqual([
     { agentId: 'a1', after: undefined, last: 4096 },
@@ -607,31 +608,31 @@ test('a reply is cut to 12 lines and 1200 characters, and its lines to 240', asy
   await step($, 'a1')
   await clock.advance(0)
   const lines = (seen.logs.get(LOG) as string).split('\n').slice(3, -1)
-  expect(lines).toEqual([...Array.from({ length: 11 }, (_, i) => 'line ' + i), 'line 11…'])
+  expect(lines).toEqual(['⏺ line 0', ...Array.from({ length: 10 }, (_, i) => '  line ' + (i + 1)), '  line 11…'])
 
   seen.messages.push(said('m2', ('x'.repeat(100) + '\n').repeat(11) + 'y'.repeat(100)))
   await step($, 'a1')
   await clock.advance(0)
-  const second = (seen.logs.get(LOG) as string).split('\n').slice(15, -1).join('\n')
-  expect(second.length).toBeLessThanOrEqual(1201)
+  const second = (seen.logs.get(LOG) as string).split('\n').slice(16, -1).join('\n')
+  expect(second.length).toBeLessThanOrEqual(1201 + 2 * 12)
   expect(second.endsWith('…')).toBe(true)
 
   seen.messages.push(said('m3', 'z'.repeat(500)))
   await step($, 'a1')
   await clock.advance(0)
-  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('z'.repeat(239) + '…')
+  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('⏺ ' + 'z'.repeat(237) + '…')
 })
 
-test('a reply line that looks like the viewer\'s own markers is indented', async ($, on) => {
+test('a reply is a block: a blank line, then ⏺ and the text, its further lines indented', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
 
-  seen.messages.push(said('m1', '✓ all done\nyou: me'))
+  seen.messages.push(said('m1', '✓ all done\n> not mine\n  indented'))
   await step($, 'a1')
   await clock.advance(0)
 
-  expect(seen.logs.get(LOG)).toContain('\n ✓ all done\n you: me\n')
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ ✓ all done\n  > not mine\n    indented\n')
 })
 
 test('the report is not shown twice when it is the last thing the subagent said', async ($, on) => {
@@ -645,7 +646,7 @@ test('the report is not shown twice when it is the last thing the subagent said'
   await report($, 'a1', 'completed', 'All good.')
   await clock.advance(0)
 
-  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\nAll good.\n\n✓ completed\n')
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ All good.\n\n✓ completed\n')
 })
 
 test('the last message is read at the report, and a report that differs is shown after the status', async ($, on) => {
@@ -657,7 +658,7 @@ test('the last message is read at the report, and a report that differs is shown
   await report($, 'a1', 'completed', 'The summary.')
   await clock.advance(0)
 
-  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\nLast words.\n\n✓ completed\n\nThe summary.\n')
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Last words.\n\n✓ completed\n\nThe summary.\n')
 })
 
 test('the status lines are exactly ✓ completed, ✓ stopped and ✗ failed', async ($, on) => {
@@ -683,7 +684,7 @@ test('a send that throws is shown as not delivered', async ($, on) => {
   seen.inboxes.set(INBOX, 'hi\n')
   await clock.advance(1000)
 
-  expect(seen.logs.get(LOG)).toContain('you: hi\n  (not delivered)\n')
+  expect(seen.logs.get(LOG)).toContain('> hi\n  (not delivered)\n')
 })
 
 test('paths under the session directory are shown relative and ones under HOME as ~/', async ($, on) => {
@@ -695,8 +696,8 @@ test('paths under the session directory are shown relative and ones under HOME a
   await $.tool.call({ tool: 'Bash', command: 'ls /home/u/.config /work/proj && cat /work/projx/b', agentId: 'a1' })
   await clock.advance(0)
 
-  expect(seen.logs.get(LOG)).toContain('→ Read src/a.ts\n')
-  expect(seen.logs.get(LOG)).toContain('→ Bash ls ~/.config . && cat /work/projx/b\n')
+  expect(seen.logs.get(LOG)).toContain('⏺ Read(src/a.ts)\n')
+  expect(seen.logs.get(LOG)).toContain('⏺ Bash(ls ~/.config . && cat /work/projx/b)\n')
 })
 
 test('a log line is cut at 240 characters', async ($, on) => {
@@ -707,5 +708,91 @@ test('a log line is cut at 240 characters', async ($, on) => {
   seen.inboxes.set(INBOX, 'q'.repeat(400) + '\n')
   await clock.advance(1000)
 
-  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('you: ' + 'q'.repeat(234) + '…')
+  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('> ' + 'q'.repeat(237) + '…')
+})
+
+const call = ($: any, input: Record<string, unknown>) => $.tool.call({ agentId: 'a1', ...input } as never)
+
+test('a tool result is written under its call: up to three lines, then how many more', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = (e: any) => (e.tool === 'Read' ? { result: {}, text: 'a\nb\nc\nd' } : { result: {}, text: '16 coupon.js\nsecond\nthird\nfourth\nfifth\n' })
+  await spawn($, 'one')
+
+  await call($, { tool: 'Read', file_path: '/work/proj/coupon.js' })
+  await call($, { tool: 'Bash', command: 'wc -l coupon.js' })
+  await clock.advance(0)
+
+  expect(seen.logs.get(LOG)).toBe(
+    'one\nhaiku-5-5\n\n⏺ Read(coupon.js)\n  ⎿  Read 4 lines\n\n⏺ Bash(wc -l coupon.js)\n  ⎿  16 coupon.js\n     second\n     third\n     … +2 lines\n',
+  )
+})
+
+test('a failed or denied call shows its first error line, and an empty result nothing', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = (e: any) => (e.tool === 'Bash' ? { result: {}, isError: true, text: 'no such file\nmore' } : e.tool === 'Edit' ? { deny: 'not allowed' } : { result: {}, text: '' })
+  await spawn($, 'one')
+
+  await call($, { tool: 'Bash', command: 'cat x' })
+  await call($, { tool: 'Edit', file_path: 'a.ts' })
+  await call($, { tool: 'Glob', pattern: '*.ts' })
+  await clock.advance(0)
+
+  const log = seen.logs.get(LOG) as string
+  expect(log).toContain('⏺ Bash(cat x)\n  ⎿  Error: no such file\n')
+  expect(log).toContain('⏺ Edit(a.ts)\n  ⎿  Error: not allowed\n')
+  expect(log.endsWith('⏺ Glob(*.ts)\n')).toBe(true)
+})
+
+test('results of parallel calls are named when another line came since their call', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = (e: any) => ({ result: {}, text: 'out of ' + e.tool })
+  await spawn($, 'one')
+
+  await Promise.all([call($, { tool: 'Grep', pattern: 'foo' }), call($, { tool: 'Glob', pattern: '*.ts' })])
+  await clock.advance(0)
+
+  const log = seen.logs.get(LOG) as string
+  expect(log).toContain('⏺ Grep(foo)\n\n⏺ Glob(*.ts)\n')
+  // the first result finds another call line last, so it says which tool it is from; so does the next, since a line came in between
+  expect(log).toContain('  ⎿  Grep: out of Grep\n  ⎿  Glob: out of Glob\n')
+})
+
+test('a call with no summary has no parentheses, any other tool shows its first string argument, and a summary is cut at 80', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  await call($, { tool: 'TodoWrite' })
+  await call($, { tool: 'WebFetch', retries: 3, url: 'https://x.test/' })
+  await call($, { tool: 'Bash', command: 'x'.repeat(200) })
+  await clock.advance(0)
+
+  const log = seen.logs.get(LOG) as string
+  expect(log).toContain('\n⏺ TodoWrite\n')
+  expect(log).toContain('\n⏺ WebFetch(https://x.test/)\n')
+  expect(log).toContain('\n⏺ Bash(' + 'x'.repeat(79) + '…)\n')
+})
+
+test('the internal SubagentHandback tool and any Subagent* tool are not logged', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = () => ({ result: {}, text: 'handed' })
+  await spawn($, 'one')
+
+  await call($, { tool: 'SubagentHandback', summary: 'x' })
+  await call($, { tool: 'SubagentOther', summary: 'x' })
+  await clock.advance(0)
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
+})
+
+test('a tool call answers without waiting for its lines', async ($, on) => {
+  mock.clock(on)
+  world(on, REX, undefined, { hang: true })
+  await spawn($, 'one')
+
+  expect(await call($, { tool: 'Bash', command: 'ls' })).toEqual({ result: {} })
 })
