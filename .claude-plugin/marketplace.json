@@ -5,44 +5,8 @@
   },
   "plugins": [
     {
-      "name": "subagent-list",
-      "source": "./units/subagent-list"
-    },
-    {
       "name": "subagent-panes",
-      "source": "./units/subagent-panes"
-    },
-    {
-      "name": "model-tiers",
-      "source": "./units/model-tiers"
-    },
-    {
-      "name": "subagent-cost",
-      "source": "./units/subagent-cost"
-    },
-    {
-      "name": "subagent-alerts",
-      "source": "./units/subagent-alerts"
-    },
-    {
-      "name": "panes-tmux",
-      "source": "./units/panes-tmux"
-    },
-    {
-      "name": "panes-iterm",
-      "source": "./units/panes-iterm"
-    },
-    {
-      "name": "pane-keep",
-      "source": "./units/pane-keep"
-    },
-    {
-      "name": "pane-talk",
-      "source": "./units/pane-talk"
-    },
-    {
-      "name": "subagent-worktrees",
-      "source": "./units/subagent-worktrees"
+      "source": "./subagent-panes"
     }
   ]
 }

@@ -1,4 +1,4 @@
-import type { PanesPlace } from '../types'
+export type PanesPlace = { anchor: string; split: 'right' | 'below' }
 
 type Rect = [number, number, number, number] // x, y, width, height as shares of the window
 type Layout = { rect: Rect; block_id?: string; split?: { before: Layout; after: Layout } }
