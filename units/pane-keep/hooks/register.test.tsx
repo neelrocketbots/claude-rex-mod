@@ -40,6 +40,7 @@ const fakePanes = {
 
       return { text: 'ok' }
     })
+    on('command.run', { command: 'listed' }, async () => ({ text: [...held.keys()].join(',') }))
     on('command.run', { command: 'finish' }, async ($: any, e: any) => {
       const gone = await $.panes.close(JSON.parse(e.args))
       if (gone) await $.panes.host({ do: 'close', pane: gone.pane })
@@ -193,7 +194,8 @@ test('a different tmux server with the same pane id is a stranger', { plugins: [
   expect(await log($, 'clear')).toBe('Review totals.js: pane left open, close it by hand')
 
   expect(seen.hostClosed).toEqual([])
-  expect(seen.removed).toEqual([A.log, A.log.replace('.log', '.in')])
+  expect(seen.removed).toContain(A.log)
+  expect(seen.removed).toContain(A.log.replace('.log', '.in'))
   expect(await log($)).toBe('No kept subagent panes.')
 })
 
@@ -229,4 +231,48 @@ test('outside any terminal nothing is closed on the host', { plugins: [fakePanes
 
   expect(await log($, 'clear')).toBe('Review totals.js: pane left open, close it by hand')
   expect(seen.hostClosed).toEqual([])
+})
+
+const listed = async ($: any) => (await $.command.run({ command: 'listed' })).text
+
+test('a kept pane stays when the session ends: a second close answers nothing and removes nothing', { plugins: [fakePanes] }, async ($, on) => {
+  const seen = watch(on)
+  await $.session.start({ cwd: '/home/u' })
+  await seed($, A)
+  await finish($, 'a1', 'failed')
+
+  await finish($, 'a1', 'stopped')
+
+  expect(seen.hostClosed).toEqual([])
+  expect(seen.removed).toEqual([])
+  expect(await listed($)).toBe('a1')
+  expect(await log($)).toBe('Review totals.js  ' + A.log)
+})
+
+test('clear then closes a kept pane on a host match, and it is gone for good', { plugins: [fakePanes] }, async ($, on) => {
+  const seen = watch(on)
+  await $.session.start({ cwd: '/home/u' })
+  await seed($, A)
+  await finish($, 'a1', 'failed')
+  await finish($, 'a1', 'stopped')
+
+  expect(await log($, 'clear')).toBe('Closed 1 kept subagent pane.')
+  expect(seen.hostClosed).toEqual(['block:a1'])
+  expect(await listed($)).toBe('')
+  await finish($, 'a1', 'failed')
+  expect(await log($)).toBe('No kept subagent panes.')
+})
+
+test('clear without a host match forgets the pane in subagent-panes and leaves it open', { plugins: [fakePanes] }, async ($, on) => {
+  const seen = watch(on)
+  await $.session.start({ cwd: '/home/u' })
+  await seed($, A)
+  await finish($, 'a1', 'failed')
+  seen.env = {}
+
+  expect(await log($, 'clear')).toBe('Review totals.js: pane left open, close it by hand')
+  expect(seen.hostClosed).toEqual([])
+  expect(await listed($)).toBe('')
+  await finish($, 'a1', 'failed')
+  expect(await log($)).toBe('No kept subagent panes.')
 })

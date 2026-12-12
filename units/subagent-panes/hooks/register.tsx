@@ -161,10 +161,13 @@ export const register: Register = on => {
   // unit keeps (it answers nothing) stays.
   on('session.end', async ($, e, next) => {
     try {
-      for (const pane of await $.panes.list()) {
-        const gone = await $.panes.close({ agentId: pane.agentId, status: 'stopped' }).catch(() => undefined)
-        if (gone) await $.panes.host({ do: 'close', pane: gone.pane }).catch(() => undefined)
-      }
+      // All at once, so many panes cannot use up the end's time limit.
+      await Promise.all(
+        (await $.panes.list()).map(async pane => {
+          const gone = await $.panes.close({ agentId: pane.agentId, status: 'stopped' }).catch(() => undefined)
+          if (gone) await $.panes.host({ do: 'close', pane: gone.pane }).catch(() => undefined)
+        }),
+      )
     } catch {
       // Ending must never wait on or fail for a pane.
     }

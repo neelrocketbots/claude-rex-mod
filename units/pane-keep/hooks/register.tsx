@@ -21,6 +21,10 @@ const whereAmI = async ($: EngineInterface): Promise<Where> => {
 
 const PREFIX = 'kept:'
 
+// Agent ids whose pane `clear` is closing right now: only those pass a close on. Any other close
+// of a kept pane (the session ending, /clear) answers nothing, so the pane stays.
+const clearing = new Set<string>()
+
 // A pane that failed or was stopped stays open with its log, so the person can read what
 // went wrong. Entries live in $.store, one key per agent, so they outlast a reload and a
 // restart; `/subagent-log` lists them and `/subagent-log clear` closes them for good.
@@ -54,7 +58,13 @@ export const register: Register = (on, options) => {
       // A store that fails must not leave a pane the caller expects closed.
     }
 
-    // Anything else, including a pane already kept (what `clear` closes), closes as usual.
+    try {
+      // A pane already kept stays unless this unit's own `clear` is the one closing it.
+      if ((await $.store.get(PREFIX + e.agentId)) !== undefined && !clearing.has(e.agentId)) return { value: undefined }
+    } catch {
+      // A store that fails must not leave a pane the caller expects closed.
+    }
+
     return next(e)
   })
 
@@ -70,10 +80,14 @@ export const register: Register = (on, options) => {
     for (const [i, pane] of kept.entries()) {
       // Only the terminal instance that made a pane may close it; any other pane id may be a stranger's.
       const mine = here.host !== undefined && !!here.instance && pane.host === here.host && pane.instance === here.instance
-      if (mine) {
-        // Forgets the pane in subagent-panes (the entry is kept, so it lets go), then closes it
-        // on the host; after a reload that unit no longer knows it, and the log is removed here.
+      // Always forgotten in subagent-panes, so it does not come back; the hook above lets this one pass.
+      clearing.add(pane.agentId)
+      try {
         await $.panes.close({ agentId: pane.agentId, status: 'completed' }).catch(() => undefined)
+      } finally {
+        clearing.delete(pane.agentId)
+      }
+      if (mine) {
         await $.panes.host({ do: 'close', pane: pane.pane }).catch(() => undefined)
         closed++
       } else {

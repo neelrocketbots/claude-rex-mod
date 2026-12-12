@@ -92,7 +92,7 @@ export const register: Register = on => {
     if (!pane) return gone
     handled.delete(e.agentId)
     reported.delete(e.agentId)
-    await $.process.run(['/bin/rm', '-f', inboxOf(pane.log)]).catch(() => undefined)
+    await $.process.run(['/bin/rm', '-f', inboxOf(pane.log)], { timeoutMs: 3000 }).catch(() => undefined)
 
     return gone
   })
