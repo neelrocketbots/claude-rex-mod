@@ -11,6 +11,7 @@ const caller = {
         e.command === 'append' ? await $.panes.append(input)
         : e.command === 'close' ? await $.panes.close(input)
         : e.command === 'host' ? await $.panes.host(input)
+        : e.command === 'track' ? await $.panes.track(input)
         : e.command === 'command' ? await $.panes.command(input)
         : await $.panes.list()
 
@@ -430,4 +431,20 @@ test('an agent that never reported is closed as stopped at the end', { plugins: 
 
   // the keeper keeps stopped panes: it saw status stopped
   expect(runs.some(argv => argv.slice(0, 3).join(' ') === 'rex block close')).toBe(false)
+})
+
+test('a status is forgotten when its pane closes: a new pane under the same id that never reports is stopped at the end', { plugins: [caller, keepsFailed] }, async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs } = host(on, 'block:me')
+
+  await spawn($, 'one')
+  await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', status: 'completed', text: 'x' } as never)
+  await clock.advance(20000)
+  expect(runs.filter(argv => argv.join(' ') === 'rex block close block:n1').length).toBe(1)
+  // the same agent id gets a new pane, which never reports
+  await call($, 'track', { agentId: 'a1', pane: 'block:n9', log: LOG, title: 'again' })
+  await $.session.end({ reason: 'exit' } as never)
+
+  // closed as stopped, which the keeper keeps: it was not closed as completed
+  expect(runs.some(argv => argv.join(' ') === 'rex block close block:n9')).toBe(false)
 })

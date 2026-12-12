@@ -129,8 +129,13 @@ const open = async ($: EngineInterface, input: { agentId: string; title: string;
 
 // Forgets the pane (a unit that keeps panes answers nothing) and closes it on the host.
 const closeAgent = async ($: EngineInterface, agentId: string, status: 'completed' | 'failed' | 'stopped') => {
-  const gone = await $.panes.close({ agentId, status })
-  if (gone) await $.panes.host({ do: 'close', pane: gone.pane })
+  try {
+    const gone = await $.panes.close({ agentId, status })
+    if (gone) await $.panes.host({ do: 'close', pane: gone.pane })
+  } finally {
+    // The pane is gone: a later pane under the same id starts with no reported status.
+    reported.delete(agentId)
+  }
 }
 
 export const register: Register = on => {
@@ -192,7 +197,8 @@ export const register: Register = on => {
     const report = await next(e)
     const agentId = e.agentId
     const status = e.status
-    reported.set(agentId, status)
+    // Only an agent with a pane has a status to remember.
+    if ((await Promise.resolve($.panes.list()).catch(() => [])).some(p => p.agentId === agentId)) reported.set(agentId, status)
     const text = '\n' + (status === 'completed' ? '✓ ' : '✗ ') + status + '\n\n' + e.text
     later(async () => {
       // An agent with no pane has nothing to show or to close.
