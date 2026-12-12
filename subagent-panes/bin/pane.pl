@@ -56,7 +56,7 @@ sub show {
   my ($l) = @_;
   # The mod strips these already; a second guard before paint adds its own colours.
   $l =~ s/\e[\]P_^X][^\a\e\n]*(?:\a|\e\\)?//g; $l =~ s/\e\[[0-?]*[ -\/]*[@-~]?//g; $l =~ s/\e[ -\/]*[0-~]?//g;
-  $l =~ s/\xc2[\x80-\x9f]//g; $l =~ s/[\x00-\x08\x0b-\x1f\x7f]//g;
+  { my $u = decode('UTF-8', $l, sub { '' }); $u =~ s/[\x{80}-\x{9f}]//g; $l = encode('UTF-8', $u) } $l =~ s/[\x00-\x08\x0b-\x1f\x7f]//g;
   my $w = cols(decode('UTF-8', $l, Encode::FB_DEFAULT)); my $need = $w ? int(($w - 1) / $C) + 1 : 1;
   my $out = paint($l);
   if ($tiny) { print "$out\n"; return }

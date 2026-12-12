@@ -146,8 +146,11 @@ const clip = (text: string) => {
 const held = new Map<string, Pane>()
 // Panes open one at a time, in spawn order, detached: no spawn waits for a terminal.
 let placing: Promise<unknown> = Promise.resolve()
-// Session folders already made.
-const made = new Set<string>()
+// Each session folder's preparation (made private, swept of leftovers), once, shared by every spawn.
+const prepared = new Map<string, Promise<void>>()
+// The opening in the queue now, and whether the session is ending: nothing opens once it is.
+let current: Promise<unknown> | undefined
+let ending = false
 // Work on observed calls (log lines, the timer): one chain per agent keeps its lines in
 // order, and nothing waits for it, so what the mod observes is never held up or failed.
 const chains = new Map<string, Promise<unknown>>()
@@ -161,8 +164,6 @@ const later = (key: string, fn: () => Promise<unknown>) => void enqueue(key, fn)
 // How long a call line waits for the reply of its own step to be read.
 const STEP_WAIT_MS = 1500
 let poller: { cancel: () => void } | undefined
-// Whether this module load has looked for files no pane of it tracks.
-let cleaned = false
 let clockSeq = 0
 let busy = false
 
@@ -198,8 +199,9 @@ const pull = async ($: EngineInterface, agentId: string) => {
   if (said.length) await append($, agentId, said.join('\n'))
 }
 
+// Through the agent's chain, so a line being appended cannot recreate the log after it.
 const removeFiles = async ($: EngineInterface, pane: Pane) => {
-  await sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox]).catch(() => undefined)
+  await enqueue(pane.id, () => sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox]).catch(() => undefined))
 }
 
 // A wait that never holds longer than ms: the answer, or nothing.
@@ -255,6 +257,8 @@ const poll = async ($: EngineInterface) => {
 // for it. Nothing here calls the terminal.
 const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; spawnedAt: number }): Promise<{ agent: Pane; title: string } | undefined> => {
   const sys = sysOf($)
+  // A spawn after a session end is a new session in this module.
+  ending = false
   const home = await $.env.get('HOME')
   if (!home || (await $.env.get('SUBAGENT_PANES')) === 'off' || held.has(input.agentId)) return undefined
   const terminal = detect(
@@ -270,17 +274,21 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
   const log = dir + '/' + input.agentId + '.log'
   const inbox = dir + '/' + input.agentId + '.in'
-  // Only the person may read what the subagents did.
-  if (!made.has(dir)) {
-    await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
-    made.add(dir)
+  // Every spawn waits for this before writing its header, so the sweep cannot take a header
+  // written by a spawn at the same moment.
+  let ready = prepared.get(dir)
+  if (!ready) {
+    ready = (async () => {
+      // Only the person may read what the subagents did.
+      await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
+      // After a reload or a crash: files of panes this module does not track.
+      const keep = [...held.values()].flatMap(p => [p.log, p.inbox]).map(path => path.slice(dir.length + 1))
+      await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => undefined)
+    })()
+    prepared.set(dir, ready)
+    ready.catch(() => prepared.delete(dir))
   }
-  // After a reload or a crash: files of panes this module does not track.
-  if (!cleaned) {
-    cleaned = true
-    const keep = [...held.values()].flatMap(p => [p.log, p.inbox]).concat([log, inbox]).map(path => path.slice(dir.length + 1))
-    await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => undefined)
-  }
+  await ready
   const title = oneLine(input.title) || 'subagent'
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n')
   const agent: Pane = {
@@ -304,9 +312,17 @@ const waiting: Pane[] = []
 // OPEN_LIMIT_MS; a full window is not waited for here but by the waiting list. Returns true
 // while the agent is waiting.
 const place = async ($: EngineInterface, agent: Pane): Promise<boolean> => {
+  if (ending) return false
   const ctl = { over: false }
-  const result = await within($, OPEN_LIMIT_MS, openPane($, agent, agent.title, ctl).catch(() => undefined))
+  let settled = false
+  const run = openPane($, agent, agent.title, ctl).catch(() => undefined).finally(() => {
+    settled = true
+  })
+  current = run
+  const result = await within($, OPEN_LIMIT_MS, run)
   ctl.over = true
+  // Given up: its outstanding terminal call is waited for (it is bounded) before the next opening starts.
+  if (!settled) await within($, LIMIT.timeoutMs, run)
   if (result === 'wait' && held.get(agent.id) === agent) return true
   if (!agent.pane) giveUp($, agent)
 
@@ -354,10 +370,25 @@ const armClose = ($: EngineInterface, agent: Pane) => {
 
 // Opens the pane: the terminal answers where, then splits; the slot of a pane finished before
 // this agent was spawned is taken, and closed at once. Stops at its next step once over.
+// Where the split finds its anchor gone (a slot whose timer fired, a pane the person closed),
+// the opening is planned once more without it.
 const openPane = async ($: EngineInterface, agent: Pane, title: string, ctl: { over: boolean }): Promise<'wait' | undefined> => {
-  const live = () => !ctl.over && held.get(agent.id) === agent
-  if (!live()) return undefined
-  const mine = [...held.values()].filter(p => p !== agent && p.pane)
+  const gone = new Set<string>()
+  for (let round = 0; round < 2; round++) {
+    const step = await openOnce($, agent, title, ctl, gone)
+    if (step.retry === undefined) return step.wait ? 'wait' : undefined
+    gone.add(step.retry)
+  }
+
+  return undefined
+}
+
+const openOnce = async (
+  $: EngineInterface, agent: Pane, title: string, ctl: { over: boolean }, gone: Set<string>,
+): Promise<{ wait?: boolean; retry?: string }> => {
+  const live = () => !ctl.over && !ending && held.get(agent.id) === agent
+  if (!live()) return {}
+  const mine = [...held.values()].filter(p => p !== agent && p.pane && !gone.has(p.pane))
   const finished = mine.filter(p => p.doneAt !== undefined).sort((a, b) => (a.doneAt ?? 0) - (b.doneAt ?? 0))
   const slots = finished.filter(p => (p.doneAt ?? 0) < agent.spawnedAt)
   const plan = await agent.terminal.place({
@@ -367,19 +398,24 @@ const openPane = async ($: EngineInterface, agent: Pane, title: string, ctl: { o
   })
   if (plan === 'full') {
     // Waits only when some pane has a running subagent, which will finish: else nothing would free room.
-    return live() && mine.some(p => p.status === undefined) ? 'wait' : undefined
+    return { wait: live() && mine.some(p => p.status === undefined) }
   }
-  if (!plan || !live()) return undefined
+  if (!plan || !live()) return {}
   // The viewer script is in the mod's own folder; without it the pane only tails.
   const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
   const script = env.CLAUDE_PLUGIN_ROOT ? env.CLAUDE_PLUGIN_ROOT + '/bin/pane.pl' : ''
-  if (!live()) return undefined
-  const pane = await agent.terminal.split(plan.place, 'agent:' + title.slice(0, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox])
-  if (!pane) return undefined
+  if (!live()) return {}
+  const pane = await agent.terminal.split(plan.place, 'agent:' + head(title, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox])
+  if (!pane) {
+    // No answer from an agent pane: it may be gone; plan once more without it. The session's own pane is never an anchor to retry.
+    const agentAnchor = mine.some(p => p.pane === plan.place.anchor)
+
+    return agentAnchor && live() ? { retry: plan.place.anchor } : {}
+  }
   if (!live()) {
     await agent.terminal.close(pane)
 
-    return undefined
+    return {}
   }
   agent.pane = pane
   const old = plan.reuse ? [...held.values()].find(p => p.pane === plan.reuse) : undefined
@@ -392,7 +428,7 @@ const openPane = async ($: EngineInterface, agent: Pane, title: string, ctl: { o
   // An agent that reported before its pane opened gets it, finished, for 20 s.
   armClose($, agent)
 
-  return undefined
+  return {}
 }
 
 // Forgets the pane, closes it on the terminal and removes its files.
@@ -427,8 +463,8 @@ export const register: Register = (on, options) => {
           const mine = await found
           if (mine && (await place($, mine.agent))) {
             waiting.push(mine.agent)
-            // A pane may have finished while this opening was looking: try again at once.
-            if ([...held.values()].some(p => p.pane && p.doneAt !== undefined)) kick($)
+            // A pane may have finished or closed while this opening was looking: try again at once.
+            kick($)
           }
         })
         .catch(() => undefined)
@@ -527,6 +563,9 @@ export const register: Register = (on, options) => {
       // Ending must never fail for the poller.
     }
     poller = undefined
+    // No opening starts from here; the one in flight is waited for (bounded), so none is left open untracked.
+    ending = true
+    await within($, LIMIT.timeoutMs, Promise.resolve(current).catch(() => undefined))
     const panes = [...held.values()]
     // Panes not yet opened are not opened: the queue finds nothing held, and nothing waits.
     held.clear()

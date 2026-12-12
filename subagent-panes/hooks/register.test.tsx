@@ -21,6 +21,10 @@ const world = (
     messages: [] as Array<Record<string, unknown>>,
     asked: [] as unknown[],
     answer: undefined as undefined | ((e: any) => unknown),
+    // anchors whose next split fails once (the pane is gone)
+    failAnchors: new Set<string>(),
+    // while set, reading the window's layout answers only once it settles
+    layoutGate: undefined as undefined | Promise<void>,
     // while set, a turn step ends only once it settles
     stepGate: undefined as undefined | Promise<void>,
     // while set, osascript answers only once it settles
@@ -90,6 +94,11 @@ const world = (
     if (mode.hangOn && argv[0] === mode.hangOn) return new Promise(() => undefined)
     // an append that never answers
     if (mode.hang && argv[0] === '/bin/sh' && argv[2]?.startsWith('cat')) return new Promise(() => undefined)
+    if (argv[0] === '/bin/sh' && argv[2]?.includes('for f in *.log *.in')) {
+      const dir = String(argv[3])
+      const keep = argv.slice(5)
+      for (const path of [...seen.logs.keys()]) if (path.startsWith(dir + '/') && !keep.includes(path.slice(dir.length + 1))) seen.logs.delete(path)
+    }
     if (argv[0] === '/bin/rm') for (const path of argv.slice(2)) seen.logs.delete(path)
     if (argv[0] === '/bin/sh' && argv[2]?.startsWith('cat')) {
       const path = String(argv.at(-1))
@@ -106,6 +115,9 @@ const world = (
 
       const answer = ok(String(argv[2]).includes('split ') ? 'GUID-' + (2 + made++) + '\n' : '')
 
+      const anchor = /unique id of target is "([^"]*)"/.exec(String(argv[2]))?.[1] ?? ''
+      if (String(argv[2]).includes('split ') && seen.failAnchors.delete(anchor)) return { value: { exitCode: 1, stdout: '', stderr: 'no such session' } }
+
       return seen.gate ? seen.gate.then(() => answer) : answer
     }
     if (argv[0] !== 'rex') return ok()
@@ -118,7 +130,11 @@ const world = (
       out = { ...size, columns: size.columns * w, rows: size.rows * h }
     }
     if (argv[1] === 'block' && argv[2] === 'ls') out = { blocks: [{ block_id: 'block:me', window_id: 'window:w' }] }
-    if (argv[1] === 'window') out = { layers: [{ layout }] }
+    if (argv[1] === 'window') {
+      out = { layers: [{ layout }] }
+      if (seen.layoutGate) return seen.layoutGate.then(() => ok(JSON.stringify(out)))
+    }
+    if (argv[1] === 'split' && seen.failAnchors.delete(String(argv[3]))) return { value: { exitCode: 0, stdout: 'null', stderr: '' } }
     if (argv[1] === 'split') {
       const fresh = 'block:n' + ++made
       layout = split(layout, String(argv[3]), String(argv[4]).replace('--split=', ''), fresh)
@@ -885,7 +901,8 @@ test('on the first spawn only, files that no pane owns are removed from the sess
 
   const sweeps = runs.filter(argv => argv[0] === '/bin/sh' && argv[2]?.includes('for f in *.log *.in'))
   expect(sweeps.length).toBe(1)
-  expect(sweeps[0]?.slice(3)).toEqual(['sh', DIR.slice(0, -1), 'a1.log', 'a1.in'])
+  // the keep list is taken inside the sweep, which every spawn waits for: no header of a spawn is at risk
+  expect(sweeps[0]?.slice(3)).toEqual(['sh', DIR.slice(0, -1)])
 })
 
 test('a log line is cut on a whole character', async ($, on) => {
@@ -1047,7 +1064,10 @@ test('an opening that takes over 5000 ms is given up, the queue goes on, and the
   await clock.advance(4999)
   expect(seen.logs.size).toBe(2)
   await clock.advance(1)
+  // the abandoned call is waited for up to 3000 ms before the next opening starts, which has its own 5000 ms
+  await clock.advance(3000)
   await clock.advance(5000)
+  await clock.advance(3000)
   await report($, 'a1', 'completed')
   await report($, 'a2', 'completed')
   await clock.advance(0)
@@ -1134,7 +1154,7 @@ test('a slot is taken only by a spawn made after the report', async ($, on) => {
 })
 
 test('the session end drops the queue: panes not yet opened are not opened and their logs go', async ($, on) => {
-  mock.clock(on)
+  const clock = mock.clock(on)
   const seen = world(on, ITERM)
   const release = hold(seen)
 
@@ -1142,8 +1162,11 @@ test('the session end drops the queue: panes not yet opened are not opened and t
   await spawnOnly($, 'two')
   await spawnOnly($, 'three')
   await settle()
-  await $.session.end({ reason: 'exit' } as never)
+  const ended = $.session.end({ reason: 'exit' } as never)
+  await settle()
   release()
+  await clock.advance(0)
+  await ended
   await settle()
 
   const scripts = osascripts(seen.runs)
@@ -1375,4 +1398,107 @@ test('the indent a result shares is dropped, and indents within it are kept', as
   await settle()
 
   expect(seen.logs.get(LOG)).toContain('  ⎿  a\n       b\n     c\n')
+})
+
+test('two spawns at once on a fresh module both keep their headers: the sweep is shared and runs first', async ($, on) => {
+  const seen = world(on, REX)
+
+  await Promise.all([spawnOnly($, 'one'), spawnOnly($, 'two')])
+  await settle()
+
+  expect(seen.logs.get(LOG)?.startsWith('one\n')).toBe(true)
+  expect(seen.logs.get(DIR + 'a2.log')?.startsWith('two\n')).toBe(true)
+  expect(seen.runs.filter(argv => argv[2]?.includes('for f in *.log *.in')).length).toBe(1)
+})
+
+test('the session end waits for the opening in flight and leaves no pane open untracked', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, ITERM)
+  const release = hold(seen)
+
+  await spawnOnly($, 'one')
+  await spawnOnly($, 'two')
+  await settle()
+  const ended = $.session.end({ reason: 'exit' } as never)
+  await settle()
+  release()
+  await ended
+  await settle()
+
+  const scripts = osascripts(seen.runs)
+  // one split was in flight and its pane is closed again; the second never starts
+  expect(scripts.filter(script => script.includes('split ')).length).toBe(1)
+  expect(scripts.filter(script => script.includes('close target')).length).toBe(1)
+  expect(seen.logs.size).toBe(0)
+})
+
+test('the session end does not wait longer than 3000 ms for an opening', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, ITERM)
+  hold(seen)
+
+  await spawnOnly($, 'one')
+  await settle()
+  const ended = $.session.end({ reason: 'exit' } as never)
+  await settle()
+  await clock.advance(3000)
+  await ended
+
+  expect(seen.logs.size).toBe(0)
+})
+
+test('Rex, a slot that is gone when the split runs: the opening is planned again without it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  for (const name of ['one', 'two', 'three']) await spawn($, name)
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  seen.failAnchors.add('block:n1')
+  await spawn($, 'four')
+
+  const made = splits(seen.runs)
+  expect(made.length).toBe(5)
+  expect(made[3]?.startsWith('block:n1 ')).toBe(true)
+  expect(made[4]?.startsWith('block:me')).toBe(false)
+  expect(made[4]?.startsWith('block:n1')).toBe(false)
+})
+
+test('iTerm2, an anchor that is gone: planned again beside another agent pane, not the session pane', async ($, on) => {
+  const seen = world(on, ITERM)
+  await spawn($, 'one')
+  await spawn($, 'two')
+  seen.failAnchors.add('GUID-3')
+  await spawn($, 'three')
+
+  const scripts = osascripts(seen.runs).filter(script => script.includes('split '))
+  expect(scripts.length).toBe(4)
+  expect(scripts[2]).toContain('unique id of target is "GUID-3"')
+  expect(scripts[3]).toContain('unique id of target is "GUID-2"')
+})
+
+test('a finished pane found while an opening looks at the full window is taken at once', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four']) await spawn($, name)
+  let release = () => {}
+  seen.layoutGate = new Promise<void>(resolve => { release = resolve })
+
+  await spawnOnly($, 'five')
+  await settle()
+  await report($, 'a2', 'completed')
+  await clock.advance(0)
+  seen.layoutGate = undefined
+  release()
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(5)
+  expect(closed(seen.runs, 'rex block close block:n2')).toBe(1)
+})
+
+test('a pane label is cut on whole characters', async ($, on) => {
+  const seen = world(on, REX)
+
+  await spawn($, '😀'.repeat(60))
+
+  expect(seen.runs.find(argv => argv[1] === 'split')).toContain('agent:' + '😀'.repeat(40))
 })

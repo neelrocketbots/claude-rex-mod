@@ -109,10 +109,9 @@ const iterm = (sys: Sys, session: string): Terminal => ({
       return made.exitCode === 0 ? made.stdout.trim() : ''
     }
     try {
-      // An anchor session the person closed answers nothing: once more on the session's own pane.
-      const pane = (await splitAt(place.anchor)) || (place.anchor === guid(session) ? '' : await splitAt(guid(session)))
-
-      return pane || undefined
+      // An anchor session the person closed answers nothing: the opening is planned again, and
+      // never falls back to the session's pane while an agent pane is open.
+      return (await splitAt(place.anchor)) || undefined
     } catch {
       return undefined
     }
