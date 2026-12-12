@@ -145,7 +145,7 @@ const world = (
   })
   let agents = 0
   on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a' + ++agents }))
-  on('tool.call', (_: unknown, e: any) => seen.answer?.(e) ?? { result: {} })
+  on('tool.call', async (_: unknown, e: any) => (await seen.answer?.(e)) ?? { result: {} })
   on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
 
   return seen
@@ -856,7 +856,7 @@ test('Write and Edit results say what was written, and a file-state note is cut 
   expect(log).toContain('⏺ Grep(a)\n  ⎿  found src/a.ts\n')
 })
 
-test('results of parallel calls are named when another line came since their call', async ($, on) => {
+test('parallel calls: the later one is held until its result, so each result sits under its own call', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = (e: any) => ({ result: {}, text: 'out of ' + e.tool })
@@ -866,9 +866,71 @@ test('results of parallel calls are named when another line came since their cal
   await clock.advance(0)
 
   const log = seen.logs.get(LOG) as string
-  expect(log).toContain('⏺ Grep(foo)\n\n⏺ Glob(*.ts)\n')
-  // the first result finds another call line last, so it says which tool it is from; so does the next, since a line came in between
-  expect(log).toContain('  ⎿  Grep: out of Grep\n  ⎿  Glob: out of Glob\n')
+  expect(log).toContain('⏺ Grep(foo)\n  ⎿  out of Grep\n\n⏺ Glob(*.ts)\n  ⎿  out of Glob\n')
+})
+
+// Answers each call only when released by the name of its argument.
+const gated = (seen: ReturnType<typeof world>) => {
+  const open = new Map<string, () => void>()
+  seen.answer = (e: any) => {
+    const name = String(e.command ?? e.file_path)
+
+    return new Promise(resolve => open.set(name, () => resolve({ result: {}, text: 'done ' + name })))
+  }
+
+  return (name: string) => open.get(name)?.()
+}
+
+test('a call that starts while another runs is held until its result, or 2000 ms', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  const release = gated(seen)
+  await spawn($, 'one')
+
+  void call($, { tool: 'Bash', command: 'sleep 5' })
+  await clock.advance(0)
+  void call($, { tool: 'Read', file_path: 'a.md' })
+  void call($, { tool: 'Read', file_path: 'b.md' })
+  await clock.advance(1999)
+  await settle()
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Bash(sleep 5)\n')
+
+  // the held calls show while they run
+  await clock.advance(1)
+  await settle()
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Bash(sleep 5)\n\n⏺ Read(a.md)\n\n⏺ Read(b.md)\n')
+
+  // their lines are no longer last: the results are named with the call
+  release('a.md')
+  await settle()
+  release('sleep 5')
+  release('b.md')
+  await settle()
+  expect(seen.logs.get(LOG)).toContain('\n  ⎿  Read(a.md): Read 1 lines\n  ⎿  Bash(sleep 5): done sleep 5\n')
+})
+
+test('a held call is written with its result when that comes first', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  const release = gated(seen)
+  await spawn($, 'one')
+
+  void call($, { tool: 'Read', file_path: 'a.md' })
+  await clock.advance(0)
+  void call($, { tool: 'Read', file_path: 'b.diff' })
+  void call($, { tool: 'Read', file_path: 'c.md' })
+  await clock.advance(500)
+  release('a.md')
+  await settle()
+  release('b.diff')
+  await settle()
+  release('c.md')
+  await clock.advance(5000)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe(
+    'one\nhaiku-5-5\n\n⏺ Read(a.md)\n  ⎿  Read 1 lines\n\n⏺ Read(b.diff)\n  ⎿  Read 1 lines\n\n⏺ Read(c.md)\n  ⎿  Read 1 lines\n',
+  )
 })
 
 test('a call with no summary has no parentheses, any other tool shows its first string argument, and a summary is cut at 80', async ($, on) => {

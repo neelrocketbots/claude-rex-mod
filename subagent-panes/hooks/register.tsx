@@ -51,6 +51,8 @@ type Pane = {
   timer?: { cancel: () => void }
   // What the last thing written was (a tool call's id, or nothing): a result goes under its own call only while that call's line is still the last.
   tail: string
+  // Calls started and not yet answered.
+  running: number
 }
 
 const short = (model?: string) => (model ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
@@ -186,6 +188,8 @@ const enqueue = (key: string, fn: () => Promise<unknown>) => {
 const later = (key: string, fn: () => Promise<unknown>) => void enqueue(key, fn)
 // How long a call line waits for the reply of its own step to be read.
 const STEP_WAIT_MS = 1500
+// How long a call that started beside a running one is held, to be written with its result.
+const HOLD_MS = 2000
 let poller: { cancel: () => void } | undefined
 let clockSeq = 0
 let busy = false
@@ -316,7 +320,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n')
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
-    root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '',
+    root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '', running: 0,
   }
   held.set(input.agentId, agent)
   try {
@@ -504,31 +508,55 @@ export const register: Register = (on, options) => {
     // The call's own line is written as it starts; the mod's internal tools are not shown.
     const id = String(e.tool_use_id ?? '') || tool + Math.random()
     const shown = !off && agentId && pane && !tool.startsWith('Subagent')
-    if (shown) {
-      // What the agent said before the call comes first, as in Claude Code's own view. The step's
-      // reply may not be read yet: the line waits for it, but never longer than STEP_WAIT_MS.
-      later(agentId, async () => {
+    const line = shown ? callLine(e as unknown as Record<string, unknown>, pane) : ''
+    let written = false
+    let timer: { cancel: () => void } | undefined
+    // Writes the call's line (with its result's lines, when given), once. What the agent said
+    // before the call comes first, as in Claude Code's own view. The step's reply may not be
+    // read yet: the line waits for it, but never longer than STEP_WAIT_MS.
+    const emit = async (under: string[] = []) => {
+      if (written || !agentId) return
+      written = true
+      await pull($, agentId)
+      const step = held.get(agentId)?.step
+      if (step) {
+        await within($, STEP_WAIT_MS, step.done)
         await pull($, agentId)
-        const step = held.get(agentId)?.step
-        if (step) {
-          await within($, STEP_WAIT_MS, step.done)
-          await pull($, agentId)
-        }
-        await append($, agentId, '\n' + callLine(e as unknown as Record<string, unknown>, pane), id)
-      })
+      }
+      await append($, agentId, '\n' + line + under.map((row, i) => '\n' + (i === 0 ? '  ⎿  ' : '     ') + row).join(''), id)
     }
-    const result = await next(e)
     if (shown) {
-      later(agentId, async () => {
-        const rows = resultLines(tool, result as Record<string, any>, e as unknown as Record<string, any>, pane)
-        if (rows.length === 0) return
-        // The log only grows: under its call while that is the last line, else named.
-        if (held.get(agentId)?.tail === id) await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' : '     ') + row).join('\n'), id)
-        else await append($, agentId, '  ⎿  ' + tool + ': ' + (rows[0] ?? ''))
-      })
+      const alone = pane.running === 0
+      pane.running++
+      if (alone) later(agentId, () => emit())
+      else {
+        // Another call of this agent is running: its line waits to be written with its result,
+        // but a call that runs long is shown anyway.
+        try {
+          timer = $.clock.after(HOLD_MS, () => later(agentId, () => emit()))
+        } catch {
+          later(agentId, () => emit())
+        }
+      }
     }
+    try {
+      const result = await next(e)
+      if (shown) {
+        timer?.cancel()
+        later(agentId, async () => {
+          const rows = resultLines(tool, result as Record<string, any>, e as unknown as Record<string, any>, pane)
+          if (!written) return emit(rows)
+          if (rows.length === 0) return
+          // The log only grows: under its call while that is the last line, else named with it.
+          if (held.get(agentId)?.tail === id) await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' : '     ') + row).join('\n'), id)
+          else await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' + line.slice(2) + ': ' : '     ') + row).join('\n'))
+        })
+      }
 
-    return result
+      return result
+    } finally {
+      if (shown) pane.running--
+    }
   })
 
   on('agent.report', async ($, e, next) => {

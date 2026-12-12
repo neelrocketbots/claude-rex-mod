@@ -43,7 +43,7 @@ sub paint {
   my $was = $res; $res = 0;
   if ($l =~ /^\xe2\x8f\xba ([\w-]+)(\(.*|)$/) { return "\e[32m\xe2\x8f\xba\e[0m \e[1m$1\e[0m$2" }
   return "\e[97m\xe2\x8f\xba\e[0m " . substr($l, 4) if $l =~ /^\xe2\x8f\xba /;
-  if ($l =~ /^  \xe2\x8e\xbf  (?:[\w-]+: )?Error/) { $res = 1; return "\e[31m$l\e[0m" }
+  if ($l =~ /^  \xe2\x8e\xbf  (?:[\w-]+(?:\(.*?\))?: )?Error/) { $res = 1; return "\e[31m$l\e[0m" }
   if ($l =~ /^  \xe2\x8e\xbf/) { $res = 1; return "\e[2m$l\e[0m" }
   if ($was and $l =~ /^     \S/) { $res = 1; return "\e[2m$l\e[0m" }
   if ($l =~ /^\xe2\x9c\x93/) { $state = 'done'; return "\e[32m$l\e[0m" }
