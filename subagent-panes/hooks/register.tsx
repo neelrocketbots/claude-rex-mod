@@ -1,0 +1,587 @@
+import type { EngineInterface, Register } from 'claude-code'
+
+import { detect, type Sys, type Terminal } from './terminals'
+
+const CLOSE_AFTER_MS = 20000
+const POLL_MS = 1000
+// Every terminal call, and every process a spawn waits on, is held to this.
+const LIMIT = { timeoutMs: 3000 }
+
+// What the pane runs, in one shell so no extra process is needed per spawn: the viewer
+// (bin/pane.pl: the log, an input line that appends to the inbox) when perl and the script
+// are there, else a plain tail of the log, which cannot be typed into.
+const PANE_COMMAND =
+  'if command -v perl >/dev/null 2>&1 && [ -f "$1" ]; then exec perl "$1" "$2" "$3"; else exec tail -n +1 -F "$2"; fi'
+// Opening one pane (not counting its wait in the queue) is given up after this.
+const OPEN_LIMIT_MS = 5000
+const SEND_LIMIT_MS = 3000
+// Removes the log and inbox files in the session's folder that no tracked pane owns.
+const LEFTOVERS =
+  'cd "$1" 2>/dev/null || exit 0; shift; for f in *.log *.in; do [ -e "$f" ] || continue; k=0; for n in "$@"; do [ "$f" = "$n" ] && k=1; done; [ $k = 0 ] && rm -f "$f"; done; exit 0'
+const MAX_LINE = 240
+const MAX_REPLY_LINES = 12
+const MAX_REPLY_CHARS = 1200
+
+type Status = 'completed' | 'failed' | 'stopped'
+// An agent the mod follows. Its log is written from the spawn on; its pane (a terminal's
+// id for it) comes later, from the queue, and may never come.
+type Pane = {
+  id: string
+  title: string
+  // The terminal the session is in; the agent has no pane unless it answers.
+  terminal: Terminal
+  pane?: string
+  // Counts spawns and reports in one order: a finished pane is a slot only for an agent spawned after its report.
+  spawnedAt: number
+  status?: Status
+  // The pane could not be opened: its files go when the agent reports.
+  gaveUp?: boolean
+  log: string
+  inbox: string
+  handled: number
+  root: string
+  home: string
+  // A step of the agent's loop in progress: its reply is read when it ends.
+  step?: { done: Promise<void>; end: () => void }
+  // The uuid of the last message of the agent read, and the last text shown from it.
+  after?: string
+  lastText: string
+  // When the agent reported completed or stopped (a count): the pane is a slot the next pane may take, oldest first. A failed pane has none.
+  doneAt?: number
+  timer?: { cancel: () => void }
+  // What the last thing written was (a tool call's id, or nothing): a result goes under its own call only while that call's line is still the last.
+  tail: string
+}
+
+const short = (model?: string) => (model ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
+
+const MAX_SUMMARY = 80
+const MAX_RESULT_LINES = 3
+// What a call carries beside the tool's own arguments.
+const ENVELOPE = new Set(['tool', 'tool_use_id', 'agentId', 'parentAgentId', 'consent'])
+
+// What a tool call is shown as: Tool(summary), the summary being what a person would look for.
+const callLine = (e: Record<string, unknown>, pane: Pick<Pane, 'root' | 'home'>) => {
+  const tool = String(e.tool)
+  const first = Object.entries(e).find(([key, value]) => !ENVELOPE.has(key) && typeof value === 'string')?.[1]
+  const arg =
+    tool === 'Bash' ? e.command
+    : ['Read', 'Edit', 'Write', 'NotebookEdit'].includes(tool) ? (e.file_path ?? e.notebook_path ?? first)
+    : tool === 'Grep' || tool === 'Glob' ? (e.pattern ?? first)
+    : first
+  const summary = shorten(String(arg ?? '').replace(/\s+/g, ' ').trim(), pane)
+
+  return '⏺ ' + tool + (summary ? '(' + (summary.length > MAX_SUMMARY ? head(summary, MAX_SUMMARY - 1) + '…' : summary) + ')' : '')
+}
+
+// What a call answered, as the lines under it: up to three, then how many more.
+const resultLines = (tool: string, result: Record<string, any> | undefined): string[] => {
+  if (!result) return []
+  const text = typeof result.deny === 'string' ? result.deny : String(result.text ?? '')
+  const rows = text.replace(/\r/g, '').split('\n').map(row => row.trimEnd())
+  while (rows.length && rows[rows.length - 1] === '') rows.pop()
+  while (rows.length && rows[0] === '') rows.shift()
+  if (typeof result.deny === 'string' || result.isError) return ['Error: ' + (rows[0] ?? '')]
+  if (rows.length === 0) return []
+  if (tool === 'Read') return ['Read ' + (result.result?.file?.numLines ?? rows.length) + ' lines']
+  // wc and the like pad their numbers: drop the indent the shown lines share.
+  const shown = rows.slice(0, MAX_RESULT_LINES)
+  const indent = Math.min(...shown.filter(row => row.trim() !== '').map(row => (/^ */.exec(row) as RegExpExecArray)[0].length))
+  const flush = shown.map(row => row.slice(indent))
+
+  return [...flush, ...(rows.length > MAX_RESULT_LINES ? ['… +' + (rows.length - MAX_RESULT_LINES) + ' lines'] : [])]
+}
+
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+// A path under the session's directory is written relative to it, one under HOME as ~/...
+export const shorten = (text: string, dirs: { root: string; home: string }) => {
+  let out = text
+  if (dirs.root.length > 1) out = out.split(dirs.root + '/').join('').replace(new RegExp(escape(dirs.root) + '(?![\\w./-])', 'g'), '.')
+  if (dirs.home.length > 1) out = out.split(dirs.home + '/').join('~/').replace(new RegExp(escape(dirs.home) + '(?![\\w./-])', 'g'), '~')
+
+  return out
+}
+
+// The first n characters, never half of one.
+const head = (text: string, n: number) => Array.from(text).slice(0, n).join('')
+const length = (text: string) => Array.from(text).length
+
+const cap = (text: string) => (length(text) > MAX_LINE ? head(text, MAX_LINE - 1) + '…' : text)
+
+// What a terminal must never be sent: escape sequences (CSI, OSC and the other string
+// forms up to BEL or ST, and the two-character ones) and every control character but the
+// newline. Tabs become spaces.
+export const strip = (text: string) =>
+  text
+    .replace(/\t/g, '    ')
+    .replace(/\x1b[\]P_^X][^\x07\x1b\n]*(?:\x07|\x1b\\)?/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]?/g, '')
+    .replace(/\x1b[ -/]*[0-~]?/g, '')
+    .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '')
+
+// A description on one line.
+const oneLine = (text: string) => strip(text).replace(/\s+/g, ' ').trim()
+
+// What a subagent said, kept to a few lines: one blank line at most between others.
+const clip = (text: string) => {
+  const lines: string[] = []
+  for (const raw of text.replace(/\r/g, '').split('\n')) {
+    const row = raw.trimEnd()
+    if (row === '' && (lines.length === 0 || lines[lines.length - 1] === '')) continue
+    lines.push(row)
+  }
+  while (lines[lines.length - 1] === '') lines.pop()
+  let out = lines.slice(0, MAX_REPLY_LINES).join('\n')
+  let cut = lines.length > MAX_REPLY_LINES
+  if (length(out) > MAX_REPLY_CHARS) {
+    out = head(out, MAX_REPLY_CHARS)
+    cut = true
+  }
+
+  return (cut ? out + '…' : out).split('\n').map(cap).join('\n')
+}
+
+// Module state: a reload forgets the panes that are open, which then stay until closed by hand.
+const held = new Map<string, Pane>()
+// Panes open one at a time, in spawn order, detached: no spawn waits for a terminal.
+let placing: Promise<unknown> = Promise.resolve()
+// Each session folder's preparation (made private, swept of leftovers), once, shared by every spawn.
+const prepared = new Map<string, Promise<void>>()
+// The opening in the queue now, and whether the session is ending: nothing opens once it is.
+let current: Promise<unknown> | undefined
+let ending = false
+// Work on observed calls (log lines, the timer): one chain per agent keeps its lines in
+// order, and nothing waits for it, so what the mod observes is never held up or failed.
+const chains = new Map<string, Promise<unknown>>()
+const enqueue = (key: string, fn: () => Promise<unknown>) => {
+  const run = (chains.get(key) ?? Promise.resolve()).then(fn).catch(() => undefined)
+  chains.set(key, run)
+
+  return run
+}
+const later = (key: string, fn: () => Promise<unknown>) => void enqueue(key, fn)
+// How long a call line waits for the reply of its own step to be read.
+const STEP_WAIT_MS = 1500
+let poller: { cancel: () => void } | undefined
+let clockSeq = 0
+let busy = false
+
+const sysOf = ($: EngineInterface): Sys => ({
+  run: (argv, stdin) => $.process.run(argv, stdin === undefined ? LIMIT : { stdin, ...LIMIT }),
+})
+
+const append = async ($: EngineInterface, agentId: string, text: string, tail = '') => {
+  const pane = held.get(agentId)
+  if (!pane) return
+  pane.tail = tail
+  const capped = strip(text).split('\n').map(cap).join('\n')
+  await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], capped + '\n').catch(() => undefined)
+}
+
+// What the agent has said since the last read: each new assistant text, as plain lines.
+// Tool calls (the arrow lines cover them), user and tool-result rows, and thinking are left out.
+const pull = async ($: EngineInterface, agentId: string) => {
+  const pane = held.get(agentId)
+  if (!pane) return
+  const found = await $.session.messages(pane.after ? { agentId, after: pane.after } : { agentId, last: 4096 })
+  if (!Array.isArray(found)) return
+  const said: string[] = []
+  for (const message of found) {
+    if (message.uuid) pane.after = message.uuid
+    if (message.role !== 'assistant') continue
+    const text = clip(message.text ?? '')
+    if (!text) continue
+    pane.lastText = message.text.trim()
+    // A block: a blank line, then ⏺ and the text, its further lines indented under it.
+    said.push('\n⏺ ' + text.split('\n').map(row => (row ? '  ' + row : row)).join('\n').slice(2))
+  }
+  if (said.length) await append($, agentId, said.join('\n'))
+}
+
+// Through the agent's chain, so a line being appended cannot recreate the log after it.
+const removeFiles = async ($: EngineInterface, pane: Pane) => {
+  await enqueue(pane.id, () => sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox]).catch(() => undefined))
+}
+
+// A wait that never holds longer than ms: the answer, or nothing.
+const within = async <T,>($: EngineInterface, ms: number, wait: Promise<T>): Promise<T | undefined> => {
+  let timer: { cancel: () => void } | undefined
+  const late = new Promise<undefined>(resolve => {
+    try {
+      timer = $.clock.after(ms, () => resolve(undefined))
+    } catch {
+      // No clock: the wait is unbounded.
+    }
+  })
+  try {
+    return await Promise.race([wait, late])
+  } finally {
+    timer?.cancel()
+  }
+}
+
+// One pass over every open pane's inbox: new lines go to the subagent, and each is echoed
+// into the pane as "you: ...", or answered there when it cannot be delivered.
+const poll = async ($: EngineInterface) => {
+  if (busy) return
+  busy = true
+  try {
+    for (const [agentId, pane] of [...held]) {
+      if (!pane.pane) continue
+      // No inbox before anything is typed is the normal case: look first, so no read fails.
+      if (!(await $.fs.exists(pane.inbox))) continue
+      const text = await $.fs.read(pane.inbox).catch(() => undefined)
+      if (text === undefined) continue
+      const lines = text.split('\n').slice(0, -1)
+      const fresh = lines.slice(pane.handled)
+      pane.handled = lines.length
+      for (const typed of fresh) {
+        if (typed.trim() === '') continue
+        if (pane.status !== undefined) {
+          await append($, agentId, '\n> ' + typed + '\n  (not delivered: the subagent had finished)')
+          continue
+        }
+        const sent = await within($, SEND_LIMIT_MS, $.session.send({ to: { agentId }, text: typed }).catch(() => undefined))
+        await append($, agentId, '\n> ' + typed + (sent?.isDelivered ? '' : '\n  (not delivered)'))
+      }
+    }
+  } catch {
+    // The next pass tries again.
+  } finally {
+    busy = false
+  }
+}
+
+// Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
+// for it. Nothing here calls the terminal.
+const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; spawnedAt: number }): Promise<{ agent: Pane; title: string } | undefined> => {
+  const sys = sysOf($)
+  // A spawn after a session end is a new session in this module.
+  ending = false
+  const home = await $.env.get('HOME')
+  if (!home || (await $.env.get('SUBAGENT_PANES')) === 'off' || held.has(input.agentId)) return undefined
+  const terminal = detect(
+    {
+      TMUX_PANE: await $.env.get('TMUX_PANE'),
+      ITERM_SESSION_ID: await $.env.get('ITERM_SESSION_ID'),
+      TERM_PROGRAM: await $.env.get('TERM_PROGRAM'),
+      REX_BLOCK: await $.env.get('REX_BLOCK'),
+    },
+    sys,
+  )
+  if (!terminal) return undefined
+  const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
+  const log = dir + '/' + input.agentId + '.log'
+  const inbox = dir + '/' + input.agentId + '.in'
+  // Every spawn waits for this before writing its header, so the sweep cannot take a header
+  // written by a spawn at the same moment.
+  let ready = prepared.get(dir)
+  if (!ready) {
+    ready = (async () => {
+      // Only the person may read what the subagents did.
+      await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
+      // After a reload or a crash: files of panes this module does not track.
+      const keep = [...held.values()].flatMap(p => [p.log, p.inbox]).map(path => path.slice(dir.length + 1))
+      await sys.run(['/bin/sh', '-c', LEFTOVERS, 'sh', dir, ...keep]).catch(() => undefined)
+    })()
+    prepared.set(dir, ready)
+    ready.catch(() => prepared.delete(dir))
+  }
+  await ready
+  const title = oneLine(input.title) || 'subagent'
+  await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n')
+  const agent: Pane = {
+    id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
+    root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '',
+  }
+  held.set(input.agentId, agent)
+  try {
+    poller ??= $.clock.every(POLL_MS, () => void poll($))
+  } catch {
+    // No clock: typing is not polled.
+  }
+
+  return { agent, title }
+}
+
+// Openings that found the window full, in spawn order. They wait for a pane to finish or close.
+const waiting: Pane[] = []
+
+// Opens the agent's pane, in the queue's turn. Its terminal calls are given up after
+// OPEN_LIMIT_MS; a full window is not waited for here but by the waiting list. Returns true
+// while the agent is waiting.
+const place = async ($: EngineInterface, agent: Pane): Promise<boolean> => {
+  if (ending) return false
+  const ctl = { over: false }
+  let settled = false
+  const run = openPane($, agent, agent.title, ctl).catch(() => undefined).finally(() => {
+    settled = true
+  })
+  current = run
+  const result = await within($, OPEN_LIMIT_MS, run)
+  ctl.over = true
+  // Given up: its outstanding terminal call is waited for (it is bounded) before the next opening starts.
+  if (!settled) await within($, LIMIT.timeoutMs, run)
+  if (result === 'wait' && held.get(agent.id) === agent) return true
+  if (!agent.pane) giveUp($, agent)
+
+  return false
+}
+
+// Tries the waiting openings, in spawn order, in the queue; stops at the first that still
+// finds no room, since the rest would find the same.
+const serve = async ($: EngineInterface) => {
+  for (const agent of [...waiting]) {
+    if (held.get(agent.id) !== agent) {
+      waiting.splice(waiting.indexOf(agent), 1)
+      continue
+    }
+    if (await place($, agent)) return
+    waiting.splice(waiting.indexOf(agent), 1)
+  }
+}
+
+// A pane finished or closed: room may have appeared.
+const kick = ($: EngineInterface) => {
+  if (waiting.length === 0) return
+  placing = placing.then(() => serve($)).catch(() => undefined)
+}
+
+// The pane could not be opened: its log goes when the agent has reported (now, if it has).
+const giveUp = ($: EngineInterface, agent: Pane) => {
+  if (held.get(agent.id) !== agent) return
+  agent.gaveUp = true
+  if (agent.status !== undefined) {
+    held.delete(agent.id)
+    void removeFiles($, agent)
+  }
+}
+
+// Closes the pane 20 s from now, unless the agent failed: a failed pane is left for the person.
+const armClose = ($: EngineInterface, agent: Pane) => {
+  if (!agent.pane || agent.timer || agent.status === undefined || agent.status === 'failed') return
+  try {
+    agent.timer = $.clock.after(CLOSE_AFTER_MS, () => void closeAgent($, agent.id).catch(() => undefined))
+  } catch {
+    // No clock: the pane stays until the session ends.
+  }
+}
+
+// Opens the pane: the terminal answers where, then splits; the slot of a pane finished before
+// this agent was spawned is taken, and closed at once. Stops at its next step once over.
+// Where the split finds its anchor gone (a slot whose timer fired, a pane the person closed),
+// the opening is planned once more without it.
+const openPane = async ($: EngineInterface, agent: Pane, title: string, ctl: { over: boolean }): Promise<'wait' | undefined> => {
+  const gone = new Set<string>()
+  for (let round = 0; round < 2; round++) {
+    const step = await openOnce($, agent, title, ctl, gone)
+    if (step.retry === undefined) return step.wait ? 'wait' : undefined
+    gone.add(step.retry)
+  }
+
+  return undefined
+}
+
+const openOnce = async (
+  $: EngineInterface, agent: Pane, title: string, ctl: { over: boolean }, gone: Set<string>,
+): Promise<{ wait?: boolean; retry?: string }> => {
+  const live = () => !ctl.over && !ending && held.get(agent.id) === agent
+  if (!live()) return {}
+  const mine = [...held.values()].filter(p => p !== agent && p.pane && !gone.has(p.pane))
+  const finished = mine.filter(p => p.doneAt !== undefined).sort((a, b) => (a.doneAt ?? 0) - (b.doneAt ?? 0))
+  const slots = finished.filter(p => (p.doneAt ?? 0) < agent.spawnedAt)
+  const plan = await agent.terminal.place({
+    slots: slots.map(p => p.pane as string),
+    open: mine.filter(p => !slots.includes(p)).map(p => p.pane as string),
+    later: finished.filter(p => !slots.includes(p)).map(p => p.pane as string),
+  })
+  if (plan === 'full') {
+    // Waits only when some pane has a running subagent, which will finish: else nothing would free room.
+    return { wait: live() && mine.some(p => p.status === undefined) }
+  }
+  if (!plan || !live()) return {}
+  // The viewer script is in the mod's own folder; without it the pane only tails.
+  const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
+  const script = env.CLAUDE_PLUGIN_ROOT ? env.CLAUDE_PLUGIN_ROOT + '/bin/pane.pl' : ''
+  if (!live()) return {}
+  const pane = await agent.terminal.split(plan.place, 'agent:' + head(title, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox])
+  if (!pane) {
+    // No answer from an agent pane: it may be gone; plan once more without it. The session's own pane is never an anchor to retry.
+    const agentAnchor = mine.some(p => p.pane === plan.place.anchor)
+
+    return agentAnchor && live() ? { retry: plan.place.anchor } : {}
+  }
+  if (!live()) {
+    await agent.terminal.close(pane)
+
+    return {}
+  }
+  agent.pane = pane
+  const old = plan.reuse ? [...held.values()].find(p => p.pane === plan.reuse) : undefined
+  if (old) {
+    old.timer?.cancel()
+    held.delete(old.id)
+    await agent.terminal.close(plan.reuse as string)
+    await removeFiles($, old)
+  }
+  // An agent that reported before its pane opened gets it, finished, for 20 s.
+  armClose($, agent)
+
+  return {}
+}
+
+// Forgets the pane, closes it on the terminal and removes its files.
+const closeAgent = async ($: EngineInterface, agentId: string) => {
+  const agent = held.get(agentId)
+  if (!agent) return
+  held.delete(agentId)
+  try {
+    if (agent.pane) await agent.terminal.close(agent.pane)
+  } finally {
+    await removeFiles($, agent)
+    kick($)
+  }
+}
+
+export const register: Register = (on, options) => {
+  const off = options.panes === 'off'
+
+  on('agent.spawn', async ($, e, next) => {
+    const started = await next(e)
+    if (!off && 'agentId' in started && started.agentId) {
+      // The moment of the spawn is taken now, before any wait: a report that comes while this
+      // agent's log is being set up must not make that agent's pane a slot for it.
+      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, spawnedAt: ++clockSeq }
+      // The place in the queue is taken now, in spawn order; the work behind it is detached.
+      let tracked: (found: { agent: Pane; title: string } | undefined) => void = () => {}
+      const found = new Promise<{ agent: Pane; title: string } | undefined>(resolve => {
+        tracked = resolve
+      })
+      placing = placing
+        .then(async () => {
+          const mine = await found
+          if (mine && (await place($, mine.agent))) {
+            waiting.push(mine.agent)
+            // A pane may have finished or closed while this opening was looking: try again at once.
+            kick($)
+          }
+        })
+        .catch(() => undefined)
+      await track($, input).then(tracked, () => tracked(undefined))
+    }
+
+    return started
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const agentId = e.agentId
+    const tool = String(e.tool)
+    const pane = agentId ? held.get(agentId) : undefined
+    // The call's own line is written as it starts; the mod's internal tools are not shown.
+    const id = String(e.tool_use_id ?? '') || tool + Math.random()
+    const shown = !off && agentId && pane && !tool.startsWith('Subagent')
+    if (shown) {
+      // What the agent said before the call comes first, as in Claude Code's own view. The step's
+      // reply may not be read yet: the line waits for it, but never longer than STEP_WAIT_MS.
+      later(agentId, async () => {
+        await pull($, agentId)
+        const step = held.get(agentId)?.step
+        if (step) {
+          await within($, STEP_WAIT_MS, step.done)
+          await pull($, agentId)
+        }
+        await append($, agentId, '\n' + callLine(e as unknown as Record<string, unknown>, pane), id)
+      })
+    }
+    const result = await next(e)
+    if (shown) {
+      later(agentId, async () => {
+        const rows = resultLines(tool, result as Record<string, any>)
+        if (rows.length === 0) return
+        // The log only grows: under its call while that is the last line, else named.
+        if (held.get(agentId)?.tail === id) await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' : '     ') + row).join('\n'), id)
+        else await append($, agentId, '  ⎿  ' + tool + ': ' + (rows[0] ?? ''))
+      })
+    }
+
+    return result
+  })
+
+  on('agent.report', async ($, e, next) => {
+    const report = await next(e)
+    const agentId = e.agentId
+    const status = e.status
+    const mine = held.get(agentId)
+    if (mine) {
+      mine.status = status
+      if (status !== 'failed') mine.doneAt = ++clockSeq
+      // A finished pane is a slot for the openings that wait.
+      if (mine.pane) kick($)
+    }
+    later(agentId, async () => {
+      // An agent the mod does not follow has nothing to show or to close.
+      const pane = held.get(agentId)
+      if (!pane) return
+      // The last thing it said, so the report below is not shown a second time.
+      await pull($, agentId).catch(() => undefined)
+      const same = pane.lastText !== '' && pane.lastText === String(e.text ?? '').trim()
+      await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same ? '' : '\n\n' + clip(String(e.text ?? ''))))
+      // Left open long enough to read, then closed (a pane not yet open starts the 20 s when it opens).
+      armClose($, pane)
+      // A pane that could not be opened leaves no log behind.
+      if (pane.gaveUp) giveUp($, pane)
+    })
+
+    return report
+  })
+
+  // What the agent says is read after each step of its loop, detached like the rest.
+  on('turn.step', async function* ($, e, next) {
+    const agentId = e.agentId
+    const pane = agentId ? held.get(agentId) : undefined
+    let end = () => {}
+    if (!off && pane) pane.step = { done: new Promise<void>(resolve => { end = resolve }), end }
+    try {
+      const result = yield* next(e)
+      if (!off && agentId && held.has(agentId)) later(agentId, () => pull($, agentId))
+
+      return result
+    } finally {
+      if (pane?.step) pane.step = undefined
+      end()
+    }
+  })
+
+  // Awaited, since the mod's $ answers only until this hook returns. Panes close all at
+  // once, so many cannot use up the end's time limit. A pane whose agent failed stays,
+  // and every agent's files go, a pane or not.
+  on('session.end', async ($, e, next) => {
+    try {
+      poller?.cancel()
+    } catch {
+      // Ending must never fail for the poller.
+    }
+    poller = undefined
+    // No opening starts from here; the one in flight is waited for (bounded), so none is left open untracked.
+    ending = true
+    await within($, LIMIT.timeoutMs, Promise.resolve(current).catch(() => undefined))
+    const panes = [...held.values()]
+    // Panes not yet opened are not opened: the queue finds nothing held, and nothing waits.
+    held.clear()
+    waiting.length = 0
+    await Promise.all(
+      panes.map(async pane => {
+        try {
+          // An agent that never reported counts as stopped.
+          if (pane.pane && (pane.status ?? 'stopped') !== 'failed') await pane.terminal.close(pane.pane)
+        } catch {
+          // Ending must never wait on or fail for a pane.
+        }
+        await removeFiles($, pane)
+      }),
+    ).catch(() => undefined)
+
+    return next(e)
+  })
+}

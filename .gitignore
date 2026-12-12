@@ -4,6 +4,6 @@ docs/*
 .worktrees/
 .superpowers/
 # laid in by Claude Code when it loads a unit
-units/*/.claude-plugin/types/
+subagent-panes/.claude-plugin/types/
 .DS_Store
 *.log
