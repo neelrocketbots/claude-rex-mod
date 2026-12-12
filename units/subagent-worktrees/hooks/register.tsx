@@ -14,7 +14,9 @@ const git = async ($: Engine, cwd: string, args: string[]) => {
 // A folder name has no slash: `a/b` is `a-b` on disk and `a/b` in the branch.
 const folderOf = (name: string) => name.replace(/\//g, '-')
 
-const keyOf = (name: string) => 'copy:' + name
+// Records are keyed by the repository root and the name together (root, a tab, name): two
+// repositories may use one name, and a name holds no tab.
+const keyOf = (root: string, name: string) => 'copy:' + root + '\t' + name
 
 const stateOf = (code: string): State =>
   code === '??' ? 'untracked'
@@ -43,11 +45,17 @@ const changesOf = (raw: string) => {
 }
 
 // The record of a copy this unit made, only where the name and the exact path both match.
+// The engine's status and release carry the name and the path, not the root: the records of
+// that name are read and the one at that exact path is the copy.
 async function recorded($: Engine, name: string | undefined, path: string) {
   if (!name) return undefined
-  const made = (await $.store.get(keyOf(name))) as Made | undefined
+  const keys = (await $.store.keys()).filter(k => k.startsWith('copy:') && k.endsWith('\t' + name))
+  for (const key of keys) {
+    const made = (await $.store.get(key)) as Made | undefined
+    if (made && made.path === path) return { ...made, key }
+  }
 
-  return made && made.path === path ? made : undefined
+  return undefined
 }
 
 // Gives an agent that the engine isolates a Git worktree at <root>/<folder>/<name> on the
@@ -87,7 +95,7 @@ export const register: Register = (on, options) => {
       const at = await git($, path, ['rev-parse', 'HEAD'])
       if (!at.ok || !at.out) throw new Error('no revision')
       const record: Made = { path, branch, root: top.out, revision: at.out }
-      await $.store.set(keyOf(e.name), record)
+      await $.store.set(keyOf(top.out, e.name), record)
 
       return { path, vcs: 'git', branch, revision: at.out }
     } catch {
@@ -129,7 +137,7 @@ export const register: Register = (on, options) => {
 
     // a branch that still holds commits outlives a release without `isDiscard`, so the work stays reachable
     const dropped = await git($, held.root, ['branch', e.isDiscard ? '-D' : '-d', held.branch])
-    await $.store.delete(keyOf(e.name))
+    await $.store.delete(held.key)
 
     return dropped.ok
       ? { isReleased: true }

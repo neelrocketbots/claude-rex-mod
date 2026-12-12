@@ -20,14 +20,14 @@ type Mode = {
 const host = (on: any, mode: Mode = {}) => {
   const runs: Run[] = []
   const exists = new Set(mode.existing ?? [])
-  const top = mode.top ?? '/repo'
+  const top = () => mode.top ?? '/repo'
   on('process.run', (_: unknown, e: any) => {
     const argv: string[] = [...e.argv]
     runs.push({ argv, cwd: e.init?.cwd ?? e.cwd })
     const ok = (stdout = '') => ({ value: { exitCode: 0, stdout, stderr: '' } })
     const no = (stderr: string) => ({ value: { exitCode: 128, stderr, stdout: '' } })
     const sub = argv.slice(1).join(' ')
-    if (sub === 'rev-parse --show-toplevel') return mode.outside ? no('not a git repository') : ok(top + '\n')
+    if (sub === 'rev-parse --show-toplevel') return mode.outside ? no('not a git repository') : ok(top() + '\n')
     if (sub === 'symbolic-ref --short refs/remotes/origin/HEAD') return mode.origin ? ok(mode.origin + '\n') : no('no origin')
     if (argv[1] === 'worktree' && argv[2] === 'add') {
       if (mode.addFails) return no('fatal: already exists')
@@ -51,6 +51,7 @@ const host = (on: any, mode: Mode = {}) => {
 
     return { value: { isSet: true, version: 1 } }
   })
+  on('store.keys', () => ({ value: [...store.keys()] }))
   on('store.delete', (_: unknown, e: any) => ({ value: { isDeleted: store.delete(e.key), version: 1 } }))
   on('fs.exists', (_: unknown, e: any) => ({ value: exists.has(e.path) }))
   on('vcs.isolate', () => ({ deny: 'engine' }))
@@ -286,4 +287,19 @@ test('releasing a copy already gone is released', async ($, on) => {
   expect(await release($)).toEqual({ isReleased: true })
   expect(git(runs, 'worktree prune')).toBeTruthy()
   expect(mine(runs)).toBeGreaterThan(0)
+})
+
+test('two repositories using one name keep separate records', async ($, on) => {
+  const mode: Mode = { top: '/one' }
+  const { runs } = host(on, mode)
+
+  await ask($, { from: '/one/src' })
+  mode.top = '/two'
+  await ask($, { from: '/two/src' })
+
+  // each copy is still answered for, and releasing one leaves the other recorded
+  expect(await release($, { path: '/one/.worktrees/try-1' })).toEqual({ isReleased: true })
+  expect(git(runs, 'worktree remove')).toMatchObject({ cwd: '/one' })
+  expect(await release($, { path: '/two/.worktrees/try-1' })).toEqual({ isReleased: true })
+  expect(runs.filter(r => r.argv[1] === 'worktree' && r.argv[2] === 'remove').map(r => r.cwd)).toEqual(['/one', '/two'])
 })
