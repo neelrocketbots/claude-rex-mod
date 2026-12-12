@@ -62,3 +62,12 @@ test('byType that is not JSON is ignored and the default applies', { options: { 
 
   expect(models).toEqual(['opus'])
 })
+
+test('a type listed as inherit in byType keeps its own model', { options: { byType: '{"Explore":"inherit"}' } }, async ($, on) => {
+  const models = seen(on)
+
+  await spawn($, { subagentType: 'Explore' })
+  await spawn($, { subagentType: 'general-purpose' })
+
+  expect(models).toEqual([undefined, 'sonnet'])
+})
