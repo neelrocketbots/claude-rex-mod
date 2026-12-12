@@ -21,6 +21,8 @@ const world = (
     messages: [] as Array<Record<string, unknown>>,
     asked: [] as unknown[],
     answer: undefined as undefined | ((e: any) => unknown),
+    // while set, osascript answers only once it settles
+    gate: undefined as undefined | Promise<void>,
     down: false,
   }
   let made = 0
@@ -95,7 +97,9 @@ const world = (
     if (argv[0] === '/usr/bin/osascript') {
       if (mode.broken) return { value: { exitCode: 1, stdout: '', stderr: 'not allowed' } }
 
-      return ok(String(argv[2]).includes('split ') ? 'GUID-' + (2 + made++) + '\n' : '')
+      const answer = ok(String(argv[2]).includes('split ') ? 'GUID-' + (2 + made++) + '\n' : '')
+
+      return seen.gate ? seen.gate.then(() => answer) : answer
     }
     if (argv[0] !== 'rex') return ok()
     if (mode.broken || (mode.gone && argv[2] === 'close')) return { value: { exitCode: 1, stdout: '', stderr: 'no such block' } }
@@ -129,7 +133,17 @@ const HOME = { HOME: '/home/u' }
 const REX = { ...HOME, REX_BLOCK: 'block:me' }
 const TMUX = { ...HOME, TMUX: '/x/tmux-1/default,1,0', TMUX_PANE: '%1' }
 const ITERM = { ...HOME, TERM_PROGRAM: 'iTerm.app', ITERM_SESSION_ID: 'w0t0p0:GUID-1' }
-const spawn = ($: any, description: string) => $.agent.spawn({ prompt: 'x', description } as never)
+// Panes open detached, in the queue: a test lets that run out before it looks.
+const settle = async () => {
+  for (let i = 0; i < 25; i++) await new Promise(resolve => (globalThis as any).setTimeout(resolve, 0))
+}
+const spawnOnly = ($: any, description: string) => $.agent.spawn({ prompt: 'x', description } as never)
+const spawn = async ($: any, description: string) => {
+  const started = await spawnOnly($, description)
+  await settle()
+
+  return started
+}
 const report = ($: any, agentId: string, status: string, text = 'x') =>
   $.agent.report({ agentId, subagentType: 'general-purpose', status, text } as never)
 const DIR = '/home/u/.cache/claude-subagent-panes/s1/'
@@ -159,7 +173,7 @@ test('in tmux, the pane is split beside the session pane with tmux alone', async
 
   await spawn($, 'one')
 
-  expect(runs[0]).toEqual(['tmux', 'list-panes', '-t', '%1', '-F', '#{pane_id} #{pane_width} #{pane_height}'])
+  expect(runs.find(argv => argv[0] === 'tmux')).toEqual(['tmux', 'list-panes', '-t', '%1', '-F', '#{pane_id} #{pane_width} #{pane_height}'])
   const split = runs.find(argv => argv[1] === 'split-window')
   expect(split?.slice(0, 11)).toEqual(['tmux', 'split-window', '-d', '-h', '-t', '%1', '-l', '40%', '-P', '-F', '#{pane_id}'])
   expect(split?.slice(-4)).toContain(LOG)
@@ -255,12 +269,16 @@ test('Rex, a tall window stacks: panes go below, never side by side', async ($, 
   expect(splits(runs)).toEqual(['block:me --split=below', 'block:n1 --split=below'])
 })
 
-test('Rex, a pane too small to split is left alone and no pane is opened', async ($, on) => {
+test('Rex, a pane too small to split is left alone, no pane is opened, and the log goes when the agent reports', async ($, on) => {
+  const clock = mock.clock(on)
   const { runs, logs } = world(on, REX, { columns: 60, rows: 12, cell_width_px: 8, cell_height_px: 16 })
 
   await spawn($, 'one')
-
   expect(splits(runs)).toEqual([])
+  expect(logs.has(LOG)).toBe(true)
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+
   expect(logs.size).toBe(0)
 })
 
@@ -276,13 +294,19 @@ test('Rex, three spawns together each get their own pane, placed after the last 
   const started = await Promise.all(['one', 'two', 'three'].map(name => spawn($, name)))
 
   expect(started.map((s: any) => s.agentId).sort()).toEqual(['a1', 'a2', 'a3'])
-  expect(splits(runs)).toEqual(['block:me --split=right', 'block:n1 --split=right', 'block:n1 --split=below'])
+  // the two agent panes are the same size: the third splits either of them, never the session's pane
+  const got = splits(runs)
+  expect(got.slice(0, 2)).toEqual(['block:me --split=right', 'block:n1 --split=right'])
+  expect(['block:n1 --split=below', 'block:n2 --split=below']).toContain(got[2])
 })
 
-test('Rex answers nothing: the spawn still resolves, no pane is opened and no log is left', async ($, on) => {
+test('Rex answers nothing: the spawn still resolves, no pane is opened and no log is left after the report', async ($, on) => {
+  const clock = mock.clock(on)
   const { logs } = world(on, REX, undefined, { broken: true })
 
   const started = await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
 
   expect(started.agentId).toBe('a1')
   expect(logs.size).toBe(0)
@@ -310,9 +334,12 @@ test('tmux, a later pane goes beside the largest open agent pane', async ($, on)
   expect(runs.filter(argv => argv[1] === 'split-window').map(argv => argv.slice(2, 6).join(' '))).toEqual(['-d -v -t %1', '-d -v -t %2'])
 })
 
-test('tmux failing opens no pane', async ($, on) => {
+test('tmux failing opens no pane and leaves no log after the report', async ($, on) => {
+  const clock = mock.clock(on)
   const { logs } = world(on, TMUX, undefined, { broken: true })
   await spawn($, 'one')
+  await report($, 'a1', 'failed')
+  await clock.advance(0)
   expect(logs.size).toBe(0)
 })
 
@@ -826,22 +853,6 @@ test('the description is one line in the header and the label', async ($, on) =>
   expect(runs.find(argv => argv[1] === 'split')).toContain('agent:Review totals.js now')
 })
 
-test('a spawn goes on without a pane after 4000 ms of opening, and nothing is tracked', async ($, on) => {
-  const clock = mock.clock(on)
-  const seen = world(on, REX, undefined, { hangOn: '/bin/mkdir' })
-
-  const first = spawn($, 'one')
-  const second = spawn($, 'two')
-  await clock.advance(3999)
-  await clock.advance(1)
-
-  expect((await first).agentId).toBe('a1')
-  expect((await second).agentId).toBe('a2')
-  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
-  await clock.advance(0)
-  expect(seen.logs.size).toBe(0)
-})
-
 test('a send that never answers is not delivered after 3000 ms, and the poll goes on', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
@@ -995,4 +1006,142 @@ test('iTerm2, a slot is split and closed, with no size asked for', async ($, on)
   expect(scripts[2]).toContain('unique id of target is "GUID-2"')
   expect(scripts[2]).toContain('close target')
   expect(scripts.some(script => script.includes('ratio') || script.includes('size'))).toBe(false)
+})
+
+// Holds every osascript until released.
+const hold = (seen: { gate?: Promise<void> }) => {
+  let release = () => {}
+  seen.gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+
+  return () => {
+    seen.gate = undefined
+    release()
+  }
+}
+const osascripts = (runs: string[][]) => runs.filter(argv => argv[0] === '/usr/bin/osascript').map(argv => argv[2] as string)
+
+test('a spawn does not wait for a terminal call: with a terminal that never answers it returns at once', async ($, on) => {
+  mock.clock(on)
+  world(on, REX, undefined, { hangOn: 'rex' })
+
+  expect((await spawnOnly($, 'one')).agentId).toBe('a1')
+  expect((await spawnOnly($, 'two')).agentId).toBe('a2')
+})
+
+test('an opening that takes over 5000 ms is given up, the queue goes on, and the log goes when the agent reports', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, undefined, { hangOn: 'rex' })
+
+  await spawnOnly($, 'one')
+  await spawnOnly($, 'two')
+  await settle()
+  await clock.advance(4999)
+  expect(seen.logs.size).toBe(2)
+  await clock.advance(1)
+  await clock.advance(5000)
+  await report($, 'a1', 'completed')
+  await report($, 'a2', 'completed')
+  await clock.advance(0)
+
+  expect(seen.logs.size).toBe(0)
+})
+
+test('ten spawned at once whose agents report before most panes open each get a pane, in spawn order, none reusing another', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, ITERM)
+  const release = hold(seen)
+
+  const names = Array.from({ length: 10 }, (_, i) => 's' + i)
+  await Promise.all(names.map(name => spawnOnly($, name)))
+  for (let i = 1; i <= 10; i++) await report($, 'a' + i, 'completed')
+  await clock.advance(1000)
+  release()
+  await settle()
+
+  const scripts = osascripts(seen.runs)
+  expect(scripts.length).toBe(10)
+  expect(scripts.map(script => /set name of made to "agent:(s\d)"/.exec(script)?.[1])).toEqual(names)
+  // none had finished when the others were spawned: no slot taken, nothing closed yet
+  expect(scripts.some(script => script.includes('close target'))).toBe(false)
+  await clock.advance(20000)
+  expect(osascripts(seen.runs).filter(script => script.includes('close target')).length).toBe(10)
+})
+
+test('a pane opened after its report closes 20 s after it opened, not after the report', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, ITERM)
+  const release = hold(seen)
+
+  await spawnOnly($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(3000)
+  release()
+  await settle()
+  expect(osascripts(seen.runs).length).toBe(1)
+  expect(seen.logs.get(LOG)).toContain('✓ completed')
+  await clock.advance(19999)
+  expect(osascripts(seen.runs).length).toBe(1)
+  await clock.advance(1)
+
+  expect(osascripts(seen.runs).filter(script => script.includes('close target')).length).toBe(1)
+})
+
+test('a failed agent whose pane opens after its report keeps the pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, ITERM)
+  const release = hold(seen)
+
+  await spawnOnly($, 'one')
+  await report($, 'a1', 'failed')
+  release()
+  await settle()
+  await clock.advance(60000)
+
+  expect(osascripts(seen.runs).length).toBe(1)
+})
+
+test('a slot is taken only by a spawn made after the report', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, ITERM)
+
+  await spawn($, 'one')
+  await spawn($, 'two')
+  const release = hold(seen)
+  // spawned before one reports, opened after: the pane of one is not its slot
+  await spawnOnly($, 'three')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  release()
+  await settle()
+  expect(osascripts(seen.runs).filter(script => script.includes('close target')).length).toBe(0)
+  expect(osascripts(seen.runs).length).toBe(3)
+  // spawned after the report: it takes the slot
+  await spawn($, 'four')
+
+  const scripts = osascripts(seen.runs)
+  expect(scripts[3]).toContain('unique id of target is "GUID-2"')
+  expect(scripts.filter(script => script.includes('close target')).length).toBe(1)
+  expect(scripts[4]).toContain('unique id of target is "GUID-2"')
+})
+
+test('the session end drops the queue: panes not yet opened are not opened and their logs go', async ($, on) => {
+  mock.clock(on)
+  const seen = world(on, ITERM)
+  const release = hold(seen)
+
+  await spawnOnly($, 'one')
+  await spawnOnly($, 'two')
+  await spawnOnly($, 'three')
+  await settle()
+  await $.session.end({ reason: 'exit' } as never)
+  release()
+  await settle()
+
+  const scripts = osascripts(seen.runs)
+  // the one being opened when the session ended is closed again; the others never start
+  expect(scripts.filter(script => script.includes('split ')).length).toBe(1)
+  expect(scripts.filter(script => script.includes('close target')).length).toBe(1)
+  expect(seen.logs.size).toBe(0)
 })
