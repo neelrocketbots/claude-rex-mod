@@ -19,14 +19,16 @@ const table = (agents: readonly AgentInfo[]) => {
 
 // Whether the budget warning was given; register() resets it when the module loads.
 let warned = false
+// Whether the timer runs: it starts once per module load, not at each session.start.
+let ticking = false
 
 // Status line and budget, from what the session knows of its agents.
 async function refresh($: any, budget: number) {
   const total = ((await $.agent.list()) as readonly AgentInfo[]).reduce((sum, a) => sum + usd(a), 0)
-  $.ui.status(total >= 0.005 ? 'subagents ' + money(total) : undefined)
+  await Promise.resolve($.ui.status(total >= 0.005 ? 'subagents ' + money(total) : undefined)).catch(() => undefined)
   if (budget > 0 && !warned && total > budget) {
     warned = true
-    $.ui.toast('Subagents have cost ' + money(total) + ' (budget ' + money(budget) + ')')
+    await Promise.resolve($.ui.toast('Subagents have cost ' + money(total) + ' (budget ' + money(budget) + ')')).catch(() => undefined)
   }
 }
 
@@ -44,10 +46,15 @@ async function tick($: any, budget: number) {
 export const register: Register = (on, options) => {
   const budget = Number(options.budget ?? 0)
   warned = false
+  ticking = false
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: COMMAND, description: 'What this session\'s subagents have cost' })
-    $.clock.every(EVERY, () => void tick($, budget).catch(() => undefined))
+    // A command that fails to register must not stop the session starting.
+    await $.command.register({ name: COMMAND, description: 'What this session\'s subagents have cost' }).catch(() => undefined)
+    if (!ticking) {
+      ticking = true
+      $.clock.every(EVERY, () => void tick($, budget).catch(() => undefined))
+    }
 
     return next(e)
   })

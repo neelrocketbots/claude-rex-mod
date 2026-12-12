@@ -39,9 +39,14 @@ const watch = (on: any, agents: AgentInfo[], broken = false) => {
 
     return { value: { exitCode: 0, stdout: '', stderr: '' } }
   })
+  let made = 0
+  on('agent.spawn', () => ({ agentId: 'a' + ++made, model: 'haiku' }))
   on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
 
   return seen
+}
+const start = async ($: any, n: number) => {
+  for (let i = 0; i < n; i++) await $.agent.spawn({ prompt: 'x', description: 'd' } as never)
 }
 const report = async ($: any, seen: { clock: { advance: (ms: number) => Promise<unknown> } }, status = 'completed', agentId = 'a1') => {
   const out = await $.agent.report({ agentId, subagentType: 'general-purpose', status, text: 'x' } as never)
@@ -104,6 +109,7 @@ test('notify off notifies no single report', { options: { notify: 'off' } }, asy
 test('the last of several to report raises All subagents finished, whatever notify says', { options: { notify: 'off' } }, async ($, on) => {
   // a1 is still listed as running when its own report arrives
   const seen = watch(on, [agent({ status: 'running' }), agent({ id: 'a2' })])
+  await start($, 2)
 
   await report($, seen)
 
@@ -118,15 +124,9 @@ test('one subagent alone raises no All subagents finished', { options: { notify:
   expect(seen.notices).toEqual([])
 })
 
-test('a sound plays through afplay', { options: { sound: 'Glass' } }, async ($, on) => {
-  const seen = watch(on, [agent({})])
+const AFPLAY = ['/usr/bin/afplay', '/System/Library/Sounds/Glass.aiff']
 
-  await report($, seen)
-
-  expect(seen.runs).toEqual([['/usr/bin/afplay', '/System/Library/Sounds/Glass.aiff']])
-})
-
-test('sound off runs nothing', async ($, on) => {
+test('notify failed: a completed lone agent plays nothing', { options: { sound: 'Glass' } }, async ($, on) => {
   const seen = watch(on, [agent({})])
 
   await report($, seen)
@@ -134,11 +134,75 @@ test('sound off runs nothing', async ($, on) => {
   expect(seen.runs).toEqual([])
 })
 
-test('a failing afplay does not break the report', { options: { sound: 'Ping' } }, async ($, on) => {
+test('notify failed: a failed agent plays the sound', { options: { sound: 'Glass' } }, async ($, on) => {
+  const seen = watch(on, [agent({ status: 'failed' })])
+
+  await report($, seen, 'failed')
+
+  expect(seen.runs).toEqual([AFPLAY])
+})
+
+test('notify all: a completed agent plays the sound', { options: { sound: 'Glass', notify: 'all' } }, async ($, on) => {
+  const seen = watch(on, [agent({})])
+
+  await report($, seen)
+
+  expect(seen.runs).toEqual([AFPLAY])
+})
+
+test('All subagents finished plays the sound even with notify off', { options: { sound: 'Glass', notify: 'off' } }, async ($, on) => {
+  const seen = watch(on, [agent({ status: 'running' }), agent({ id: 'a2' })])
+  await start($, 2)
+
+  await report($, seen)
+
+  expect(seen.runs).toEqual([AFPLAY])
+})
+
+test('sound off runs nothing', { options: { notify: 'all' } }, async ($, on) => {
+  const seen = watch(on, [agent({})])
+
+  await report($, seen)
+
+  expect(seen.runs).toEqual([])
+})
+
+test('a failing afplay does not break the report', { options: { sound: 'Ping', notify: 'all' } }, async ($, on) => {
   const seen = watch(on, [agent({})], true)
 
   const out = await report($, seen)
 
   expect(out.text).toBe('x')
   expect(seen.toasts).toEqual(['✓ Review totals.js'])
+})
+
+test('the last report of a batch raises only All subagents finished', { options: { notify: 'all' } }, async ($, on) => {
+  const seen = watch(on, [agent({ status: 'running' }), agent({ id: 'a2' })])
+  await start($, 2)
+
+  await report($, seen)
+
+  expect(seen.notices).toEqual(['All subagents finished'])
+})
+
+test('All subagents finished is per batch: a later lone agent raises nothing', { options: { notify: 'off' } }, async ($, on) => {
+  const agents = [agent({ status: 'running' }), agent({ id: 'a2', status: 'running' })]
+  const seen = watch(on, agents)
+  await start($, 2)
+
+  // a2 reports while a1 still runs: nothing yet
+  agents[1] = agent({ id: 'a2' })
+  await report($, seen, 'completed', 'a2')
+  expect(seen.notices).toEqual([])
+  // a1 is the last of the batch
+  agents[0] = agent({})
+  await report($, seen)
+  expect(seen.notices).toEqual(['All subagents finished'])
+
+  // a lone third agent starts and finishes
+  await start($, 1)
+  agents.push(agent({ id: 'a3' }))
+  await report($, seen, 'completed', 'a3')
+
+  expect(seen.notices).toEqual(['All subagents finished'])
 })
