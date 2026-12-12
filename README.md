@@ -47,11 +47,11 @@ An input line stays at the bottom of the pane. What you enter is sent to the sub
 
 ## When panes close
 
-A pane closes 20 seconds after its subagent reports `completed` or `stopped`, and all remaining panes close when the session ends. A pane whose subagent `failed` is never closed by the mod: it stays for you to read and close. Logs live in `~/.cache/claude-subagent-panes/<session id>/` and are removed when the session ends (a failed pane's too).
+A pane closes 20 seconds after its subagent reports `completed` or `stopped` (or 20 seconds after it opens, if it opened later), and all remaining panes close when the session ends. A pane whose subagent `failed` is never closed by the mod: it stays for you to read and close. Logs live in `~/.cache/claude-subagent-panes/<session id>/` and are removed when the session ends (a failed pane's too).
 
 ## Off switches and limits
 
-Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`. Changing the option reloads the mod; panes open at that moment are left for you to close. Not tested: iTerm2 has only run against a fake, and tmux below 3.0 has not been tried.
+Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`. Changing the option reloads the mod; panes open at that moment are left for you to close. Run for real in Rex only: tmux and iTerm2 have run against fakes, and tmux below 3.0 has not been tried.
 
 ## Development and licence
 
