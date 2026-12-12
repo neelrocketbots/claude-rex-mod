@@ -1,0 +1,12 @@
+{
+  "name": "pane-talk",
+  "version": "0.1.0",
+  "description": "Lets a line typed in a subagent pane reach that subagent as a message",
+  "author": {
+    "name": "Neel Singh"
+  },
+  "license": "Apache-2.0",
+  "dependencies": [
+    "subagent-panes"
+  ]
+}
