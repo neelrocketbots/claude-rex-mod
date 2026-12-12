@@ -94,15 +94,15 @@ test("a failed subagent's pane is not closed", { plugins: [fakePanes] }, async (
   expect(seen.removed).toEqual([])
 })
 
-test('a stopped one is kept too', { plugins: [fakePanes] }, async ($, on) => {
+test('a stopped one closes like a completed one with the default', { plugins: [fakePanes] }, async ($, on) => {
   const seen = watch(on)
   await $.session.start({ cwd: '/home/u' })
   await seed($, A)
 
   await finish($, 'a1', 'stopped')
 
-  expect(seen.hostClosed).toEqual([])
-  expect(seen.removed).toEqual([])
+  expect(seen.hostClosed).toEqual(['block:a1'])
+  expect(seen.removed).toContain(A.log)
 })
 
 test('a completed one closes as before', { plugins: [fakePanes] }, async ($, on) => {
@@ -143,7 +143,7 @@ test('a kept log survives a reload: /subagent-log lists it by title and path', {
   await $.session.start({ cwd: '/home/u' })
   await seed($, A, B)
   await finish($, 'a1', 'failed')
-  await finish($, 'a2', 'stopped')
+  await finish($, 'a2', 'failed')
 
   // The module keeps nothing in variables: the list is read from the store each time.
   expect(await log($)).toBe('Review totals.js  ' + A.log + '\nFix shop tests  ' + B.log)
@@ -154,7 +154,7 @@ test('/subagent-log clear closes the kept panes and deletes their logs', { plugi
   await $.session.start({ cwd: '/home/u' })
   await seed($, A, B)
   await finish($, 'a1', 'failed')
-  await finish($, 'a2', 'stopped')
+  await finish($, 'a2', 'failed')
 
   expect(await log($, 'clear')).toBe('Closed 2 kept subagent panes.')
 

@@ -389,3 +389,45 @@ test('the pane command is a plain tail of the log, and the split runs what anoth
 
   expect(runs.find(argv => argv[1] === 'split')?.join(' ')).toContain('-- wrapped tail -n +1 -F ' + LOG)
 })
+
+// Another unit that keeps what failed or stopped, as pane-keep does by default.
+const keepsFailed = {
+  name: 'keeps-failed',
+  register: (on: any) => {
+    on('panes.close', (_: any, e: any, next: any) => (e.status === 'failed' || e.status === 'stopped' ? { value: undefined } : next(e)))
+  },
+}
+
+test('a session ending after a completed report closes the pane as completed, so a keeper lets it go', { plugins: [caller, keepsFailed] }, async ($, on) => {
+  mock.clock(on)
+  const { runs, logs } = host(on, 'block:me')
+
+  await spawn($, 'one')
+  await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', status: 'completed', text: 'x' } as never)
+  await $.session.end({ reason: 'exit' } as never)
+
+  expect(runs.some(argv => argv.join(' ') === 'rex block close block:n1')).toBe(true)
+  expect(logs.has(LOG)).toBe(false)
+})
+
+test('a session ending after a failed report closes the pane as failed, so a keeper keeps it', { plugins: [caller, keepsFailed] }, async ($, on) => {
+  mock.clock(on)
+  const { runs } = host(on, 'block:me')
+
+  await spawn($, 'one')
+  await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', status: 'failed', text: 'x' } as never)
+  await $.session.end({ reason: 'exit' } as never)
+
+  expect(runs.some(argv => argv.slice(0, 3).join(' ') === 'rex block close')).toBe(false)
+})
+
+test('an agent that never reported is closed as stopped at the end', { plugins: [caller, keepsFailed] }, async ($, on) => {
+  mock.clock(on)
+  const { runs } = host(on, 'block:me')
+
+  await spawn($, 'one')
+  await $.session.end({ reason: 'exit' } as never)
+
+  // the keeper keeps stopped panes: it saw status stopped
+  expect(runs.some(argv => argv.slice(0, 3).join(' ') === 'rex block close')).toBe(false)
+})

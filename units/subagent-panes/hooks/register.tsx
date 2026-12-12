@@ -20,6 +20,8 @@ const line = (e: Record<string, unknown>) => {
 // the subagent stays an in-process one and costs nothing extra. The panes are module
 // variables: a reload forgets ones that are open, which then stay until closed by hand.
 const held = new Map<string, PanesPane>()
+// What each agent reported, so the session ending closes a finished pane as the status it finished with.
+const reported = new Map<string, 'completed' | 'failed' | 'stopped'>()
 // Spawns arrive together: placing one pane at a time lets each see the last.
 let placing: Promise<unknown> = Promise.resolve()
 // The unit's work on observed calls (log lines, the timer): one chain keeps the lines in
@@ -164,7 +166,9 @@ export const register: Register = on => {
       // All at once, so many panes cannot use up the end's time limit.
       await Promise.all(
         (await $.panes.list()).map(async pane => {
-          const gone = await $.panes.close({ agentId: pane.agentId, status: 'stopped' }).catch(() => undefined)
+          // Only an agent that never reported is stopped by the end.
+          const gone = await $.panes.close({ agentId: pane.agentId, status: reported.get(pane.agentId) ?? 'stopped' }).catch(() => undefined)
+          reported.delete(pane.agentId)
           if (gone) await $.panes.host({ do: 'close', pane: gone.pane }).catch(() => undefined)
         }),
       )
@@ -188,6 +192,7 @@ export const register: Register = on => {
     const report = await next(e)
     const agentId = e.agentId
     const status = e.status
+    reported.set(agentId, status)
     const text = '\n' + (status === 'completed' ? '✓ ' : '✗ ') + status + '\n\n' + e.text
     later(async () => {
       // An agent with no pane has nothing to show or to close.

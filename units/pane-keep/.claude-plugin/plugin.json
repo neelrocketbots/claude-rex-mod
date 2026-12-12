@@ -13,7 +13,7 @@
     "keep": {
       "type": "string",
       "title": "Panes to keep",
-      "description": "Which subagent panes stay open: failed (failed or stopped ones), all, or none",
+      "description": "Which subagent panes stay open: failed (those of failed subagents), all, or none",
       "options": [
         "failed",
         "all",

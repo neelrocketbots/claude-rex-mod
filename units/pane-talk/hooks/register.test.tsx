@@ -58,12 +58,14 @@ const pane = { agentId: 'a1', pane: 'block:a1', log: LOG, title: 'Review totals.
 // The world beneath: the inbox file is whatever the test says, session.send is recorded,
 // and the processes the noun runs are kept in order.
 const world = (on: any, delivered: unknown = { isDelivered: true }) => {
-  const seen = { sent: [] as unknown[], appended: [] as string[], hosted: [] as any[], removed: [] as string[], inbox: undefined as string | undefined }
+  const seen = { sent: [] as unknown[], appended: [] as string[], hosted: [] as any[], removed: [] as string[], reads: 0, inbox: undefined as string | undefined }
   const clock = mock.clock(on)
   on('command.register', () => ({ value: undefined }))
   on('session.start', () => ({ cwd: '/home/u' }))
   on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
+  on('fs.exists', (_: unknown, e: any) => ({ value: e.path === INBOX && seen.inbox !== undefined }))
   on('fs.read', (_: unknown, e: any) => {
+    seen.reads++
     if (e.path !== INBOX || seen.inbox === undefined) throw new Error('ENOENT')
 
     return { value: seen.inbox }
@@ -149,12 +151,13 @@ test('a message the engine does not deliver is reported in the pane', { plugins:
   expect(seen.appended).toEqual(['not sent: no such agent'])
 })
 
-test('a pane with no inbox yet is left alone', { plugins: [fakePanes] }, async ($, on) => {
+test('a pane with no inbox yet is left alone, and nothing is read', { plugins: [fakePanes] }, async ($, on) => {
   const { seen, clock } = world(on)
   await start($)
 
   await clock.advance(3000)
 
+  expect(seen.reads).toBe(0)
   expect(seen.sent).toEqual([])
   expect(seen.appended).toEqual([])
 })

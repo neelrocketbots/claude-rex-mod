@@ -24,7 +24,8 @@ const poll = async ($: EngineInterface) => {
   busy = true
   try {
     for (const pane of await $.panes.list()) {
-      const text = await $.fs.read(inboxOf(pane.log)).catch(() => undefined)
+      // No inbox before anything is typed is the normal case: look first, so no read fails.
+      const text = (await $.fs.exists(inboxOf(pane.log))) ? await $.fs.read(inboxOf(pane.log)).catch(() => undefined) : undefined
       const lines = text === undefined ? [] : text.split('\n').slice(0, -1)
       // First sight of a pane that was open before this module loaded: what is typed already was handled.
       if (!handled.has(pane.agentId)) {

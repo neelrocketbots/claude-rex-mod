@@ -31,7 +31,7 @@ The installer then asks two things:
 | subagent-panes | Opens a terminal pane per subagent and offers pane control to other units | Rex, tmux or iTerm2 | |
 | panes-tmux | Puts the panes in tmux splits | subagent-panes | |
 | panes-iterm | Puts the panes in iTerm2 splits | subagent-panes | |
-| pane-keep | Keeps the pane of a failed or stopped subagent open | subagent-panes | `keep` |
+| pane-keep | Keeps the pane of a failed subagent open | subagent-panes | `keep` |
 | pane-talk | Sends a line typed in a pane to that subagent | subagent-panes | |
 | model-tiers | Gives subagents that name no model a default tier | | `default`, `byType` |
 | subagent-cost | Shows what the subagents have cost | | `budget` |
@@ -54,7 +54,7 @@ panes-iterm has not been run against a real iTerm2 yet. It is tested against a f
 
 ## pane-keep
 
-Option `keep`: `failed` (the default) keeps the pane of a failed or stopped subagent, `all` keeps every pane, `none` keeps none.
+Option `keep`: `failed` (the default) keeps the pane of a failed subagent (a stopped one closes like a completed one), `all` keeps every pane, `none` keeps none.
 
 Run `/subagent-log` to list the kept panes and their logs. Run `/subagent-log clear` to close them and remove the logs. A pane is closed only by the terminal that made it (the same Rex server, tmux server or iTerm2 session); for any other, the logs are removed and the answer says `<title>: pane left open, close it by hand`.
 

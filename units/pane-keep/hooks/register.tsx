@@ -25,12 +25,12 @@ const PREFIX = 'kept:'
 // of a kept pane (the session ending, /clear) answers nothing, so the pane stays.
 const clearing = new Set<string>()
 
-// A pane that failed or was stopped stays open with its log, so the person can read what
+// A pane that failed stays open with its log, so the person can read what
 // went wrong. Entries live in $.store, one key per agent, so they outlast a reload and a
 // restart; `/subagent-log` lists them and `/subagent-log clear` closes them for good.
 export const register: Register = (on, options) => {
   const keeps = (status: string) =>
-    options.keep === 'all' || (options.keep === 'failed' && (status === 'failed' || status === 'stopped'))
+    options.keep === 'all' || (options.keep === 'failed' && status === 'failed')
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
