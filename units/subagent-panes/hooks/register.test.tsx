@@ -29,7 +29,7 @@ const host = (
   on: any,
   rexBlock: string | undefined,
   size = { columns: 200, rows: 50, cell_width_px: 8, cell_height_px: 16 },
-  mode: { broken?: boolean; gone?: boolean; off?: boolean; noHome?: boolean; throws?: boolean } = {},
+  mode: { broken?: boolean; gone?: boolean; off?: boolean; noHome?: boolean; throws?: boolean | 'append' } = {},
 ): Fake => {
   const fake: Fake = { runs: [], logs: new Map() }
   let made = 0
@@ -60,7 +60,7 @@ const host = (
   on('process.run', (_: unknown, e: any) => {
     const argv: string[] = [...e.argv]
     fake.runs.push(argv)
-    if (mode.throws) throw new Error('host down')
+    if (mode.throws === true || (mode.throws === 'append' && argv[0] === '/bin/sh')) throw new Error('host down')
     if (argv[0] === '/bin/rm') fake.logs.delete(argv[2] as string)
     if (argv[0] === '/bin/sh') {
       const path = String(argv.at(-1))
@@ -281,16 +281,40 @@ test('with HOME unset or empty, no pane is opened', async ($, on) => {
   expect(splits(runs)).toEqual([])
 })
 
-test('a failing append and a failing open leave the observed answers intact', async ($, on) => {
-  const clock = mock.clock(on)
-  host(on, 'block:me', undefined, { throws: true })
-
+const EXPECTED = JSON.stringify({
+  started: { model: 'claude-haiku-5-5', agentId: 'a1' },
+  called: { result: {} },
+  report: { text: 'done' },
+})
+const observed = async ($: any, clock: any) => {
   const started = await spawn($, 'one')
-  const call = await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  const called = await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
   const report = await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', status: 'completed', text: 'done' } as never)
   await clock.advance(20000)
 
-  expect(started.agentId).toBe('a1')
-  expect(call).toBeTruthy()
-  expect(report.text).toBe('done')
+  return JSON.stringify({ started, called, report })
+}
+
+test('a failing append leaves the observed answers intact and the pane is still closed', async ($, on) => {
+  const clock = mock.clock(on)
+  const { runs } = host(on, 'block:me', undefined, { throws: 'append' })
+
+  const answers = await observed($, clock)
+
+  expect(answers).toBe(EXPECTED)
+  expect(runs.some(argv => argv.join(' ') === 'rex block close block:n1')).toBe(true)
+})
+
+test('a failing open leaves the spawn answer intact', async ($, on) => {
+  const clock = mock.clock(on)
+  host(on, 'block:me', undefined, { throws: true })
+
+  expect(await observed($, clock)).toBe(EXPECTED)
+})
+
+test('with no failure the observed answers are the ones the failing tests compare with', async ($, on) => {
+  const clock = mock.clock(on)
+  host(on, 'block:me')
+
+  expect(await observed($, clock)).toBe(EXPECTED)
 })

@@ -23,6 +23,7 @@ let placing: Promise<unknown> = Promise.resolve()
 // The unit's work on observed calls (log lines, the timer): one chain keeps the lines in
 // order, and nothing waits for it, so what the unit observes is never held up or failed.
 let work: Promise<unknown> = Promise.resolve()
+// Calling $ after the hook returned is safe here: the unit hooks no events on its own noun.
 const later = (fn: () => Promise<unknown>) => {
   work = work.then(fn).catch(() => undefined)
 }
@@ -167,7 +168,7 @@ export const register: Register = on => {
     later(async () => {
       // An agent with no pane has nothing to show or to close.
       if (!(await $.panes.list()).some(p => p.agentId === agentId)) return
-      await $.panes.append({ agentId, text })
+      await $.panes.append({ agentId, text }).catch(() => undefined)
       // Left open long enough to read, then closed with its log.
       await Promise.resolve($.clock.after(CLOSE_AFTER_MS, () => void closeAgent($, agentId, status).catch(() => undefined)))
     })
