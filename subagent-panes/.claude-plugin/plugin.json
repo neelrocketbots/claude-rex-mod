@@ -1,6 +1,6 @@
 {
   "name": "subagent-panes",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Opens a terminal pane per subagent that follows its tool calls and report, and sends what you type there to the subagent",
   "author": {
     "name": "Neel Singh"
@@ -16,6 +16,16 @@
         "off"
       ],
       "default": "on"
+    },
+    "detail": {
+      "type": "string",
+      "title": "Pane detail",
+      "description": "summary sums up the tool calls between a subagent's sentences in one line, as Claude Code does; full lists every call with the start of its result",
+      "options": [
+        "summary",
+        "full"
+      ],
+      "default": "summary"
     }
   }
 }
