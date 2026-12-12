@@ -1,7 +1,10 @@
 // share: the percentage of the anchor the new pane takes, when it is not half.
 export type PanesPlace = { anchor: string; split: 'right' | 'below'; share?: number }
 // What is open: finished panes whose slot a new one may take (oldest first), and the other agent panes.
-export type PanesOpen = { slots: string[]; open: string[] }
+// later: panes that finished after this spawn; with no room otherwise, the oldest of them is taken.
+export type PanesOpen = { slots: string[]; open: string[]; later: string[] }
+// The window has no room for another readable pane.
+export type PanesFull = 'full'
 export type PanesPlan = { place: PanesPlace; reuse?: string }
 export type Cells = { c: number; r: number } // a pane's size in columns and rows
 
@@ -27,8 +30,10 @@ const direction = (size: Cells, cell: number, share: number, checked: boolean): 
 // 1. the slot of a finished pane, oldest first: split it, and the caller closes it;
 // 2. with no agent pane open, a share of the session's pane (FIRST_SHARE);
 // 3. else half of the largest agent pane that is open. The session's pane is not split
-//    again while an agent pane is open.
-export const plan = (panes: Map<string, Cells>, cell: number, session: string, req: PanesOpen): PanesPlan | undefined => {
+//    again while an agent pane is open;
+// 4. with no room for that, the slot of the oldest finished pane, whenever it finished;
+//    else 'full'.
+export const plan = (panes: Map<string, Cells>, cell: number, session: string, req: PanesOpen): PanesPlan | PanesFull | undefined => {
   for (const slot of req.slots) {
     const size = panes.get(slot)
     if (!size) continue
@@ -41,7 +46,7 @@ export const plan = (panes: Map<string, Cells>, cell: number, session: string, r
     const mine = panes.get(session)
     const split = mine && direction(mine, cell, FIRST_SHARE, true)
 
-    return split ? { place: { anchor: session, split, share: FIRST_SHARE } } : undefined
+    return split ? { place: { anchor: session, split, share: FIRST_SHARE } } : 'full'
   }
   const best = open
     .map(id => ({ id, size: panes.get(id) as Cells }))
@@ -49,11 +54,18 @@ export const plan = (panes: Map<string, Cells>, cell: number, session: string, r
     .filter(p => p.split !== undefined)
     .sort((a, b) => b.area - a.area)[0]
 
-  return best && { place: { anchor: best.id, split: best.split as 'right' | 'below' } }
+  if (best) return { place: { anchor: best.id, split: best.split as 'right' | 'below' } }
+  for (const slot of req.later) {
+    const size = panes.get(slot)
+    const split = size && direction(size, cell, 50, false)
+    if (split) return { place: { anchor: slot, split }, reuse: slot }
+  }
+
+  return 'full'
 }
 
 // The same from Rex's window layout: shares of the window, and its size in cells.
-export const choosePlace = (view: View, size: Size, session: string, req: PanesOpen): PanesPlan | undefined => {
+export const choosePlace = (view: View, size: Size, session: string, req: PanesOpen): PanesPlan | PanesFull | undefined => {
   if (!size?.columns || !size.rows) return undefined
   const rects = new Map<string, Rect>()
   for (const layer of view?.layers ?? []) if (layer.layout) leaves(layer.layout, rects)

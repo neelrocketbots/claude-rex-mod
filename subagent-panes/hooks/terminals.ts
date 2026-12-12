@@ -1,4 +1,4 @@
-import { choosePlace, plan, type Cells, type PanesOpen, type PanesPlace, type PanesPlan } from './layout'
+import { choosePlace, plan, type Cells, type PanesFull, type PanesOpen, type PanesPlace, type PanesPlan } from './layout'
 
 // What the terminals need from the engine: a process run with the 3000 ms limit every
 // terminal call carries.
@@ -10,7 +10,7 @@ export type Sys = {
 // the session's pane for the first, else half the largest open pane), opens it, and
 // closes it. Every method swallows its failures: no place, no pane, or nothing.
 export type Terminal = {
-  place: (req: PanesOpen) => Promise<PanesPlan | undefined>
+  place: (req: PanesOpen) => Promise<PanesPlan | PanesFull | undefined>
   split: (place: PanesPlace, label: string, argv: string[]) => Promise<string | undefined>
   close: (pane: string) => Promise<void>
 }

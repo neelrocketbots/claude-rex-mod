@@ -19,7 +19,7 @@ The mod looks for the innermost terminal first: tmux (`TMUX_PANE`), then iTerm2,
 - With no agent pane open, the first takes 40% of the session's pane (Rex and tmux; iTerm2 cannot size panes): to the right if the pane is wide as drawn, else below. A pane never gets smaller than 45 columns by 10 rows, or it does not open.
 - Otherwise it splits the largest open agent pane in half, along its longer side. The session's pane is not split again while an agent pane is open, and focus never moves.
 
-A spawn never waits for its pane: panes open one at a time, in spawn order, and a subagent that finishes first gets its pane anyway, showing the whole log. Every terminal call is cut off after 3 seconds, and opening one pane after 5. A pane that cannot open leaves no log behind.
+When the window has no room for another readable pane, a new subagent's pane takes the place of the oldest finished one, or waits for one to finish. A spawn never waits for its pane: panes open one at a time, in spawn order, and a subagent that finishes first gets its pane anyway, showing the whole log. Every terminal call is cut off after 3 seconds, and opening one pane after 5. A pane that cannot open leaves no log behind.
 
 ## What a pane shows
 

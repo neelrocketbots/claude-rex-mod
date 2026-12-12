@@ -1206,3 +1206,101 @@ test('iTerm2: panes that finished after the spawn are open panes, so the next on
   expect(scripts[1]).toContain('unique id of target is "GUID-2"')
   expect(scripts[2]).toContain('unique id of target is "GUID-3"')
 })
+
+// A window with room for four readable panes: 200 x 25 cells, each split in half down to 50 x 12.
+const FOUR = { columns: 200, rows: 25, cell_width_px: 8, cell_height_px: 16 }
+const labels = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[1] === 'split').map(argv => argv[6])
+const rexCalls = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex').length
+
+test('a full window, one pane finished after the spawn: the extra pane takes its slot', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four']) await spawn($, name)
+  expect(splits(seen.runs).length).toBe(4)
+  let release = () => {}
+  seen.writeGate = { path: DIR + 'a5.log', wait: new Promise<void>(resolve => { release = resolve }) }
+
+  const fifth = spawnOnly($, 'five')
+  await settle()
+  await report($, 'a2', 'completed')
+  await clock.advance(0)
+  release()
+  await fifth
+  await settle()
+
+  const made = splits(seen.runs)
+  expect(made.length).toBe(5)
+  expect(made[4]?.startsWith('block:n2 ')).toBe(true)
+  expect(closed(seen.runs, 'rex block close block:n2')).toBe(1)
+})
+
+test('a full window, none finished: the extra opening waits without calling the terminal, and opens at the first report', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four', 'five']) await spawn($, name)
+
+  expect(splits(seen.runs).length).toBe(4)
+  const calls = rexCalls(seen.runs)
+  await clock.advance(60000)
+  await settle()
+  expect(rexCalls(seen.runs)).toBe(calls)
+  expect(seen.logs.has(DIR + 'a5.log')).toBe(true)
+
+  await report($, 'a3', 'completed')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(5)
+  expect(splits(seen.runs)[4]?.startsWith('block:n3 ')).toBe(true)
+  expect(closed(seen.runs, 'rex block close block:n3')).toBe(1)
+})
+
+test('two waiting openings are served in spawn order', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four', 'five', 'six']) await spawn($, name)
+
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await settle()
+  expect(splits(seen.runs).length).toBe(5)
+  await report($, 'a3', 'completed')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).slice(4).map(s => s.split(' ')[0])).toEqual(['block:n1', 'block:n3'])
+  expect(labels(seen.runs).slice(4)).toEqual(['agent:five', 'agent:six'])
+})
+
+test('a failed pane is never taken by a waiting opening', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four', 'five']) await spawn($, name)
+
+  await report($, 'a1', 'failed')
+  await clock.advance(0)
+  await settle()
+  expect(splits(seen.runs).length).toBe(4)
+  await report($, 'a2', 'completed')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs)[4]?.startsWith('block:n2 ')).toBe(true)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('the session end drops the waiting openings and leaves no files', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, FOUR)
+  for (const name of ['one', 'two', 'three', 'four', 'five']) await spawn($, name)
+  const calls = rexCalls(seen.runs)
+
+  await $.session.end({ reason: 'exit' } as never)
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.size).toBe(0)
+  expect(splits(seen.runs).length).toBe(4)
+  expect(rexCalls(seen.runs) - calls).toBeLessThanOrEqual(4)
+})
