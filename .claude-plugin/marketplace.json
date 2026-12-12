@@ -31,6 +31,14 @@
     {
       "name": "panes-iterm",
       "source": "./units/panes-iterm"
+    },
+    {
+      "name": "pane-keep",
+      "source": "./units/pane-keep"
+    },
+    {
+      "name": "pane-talk",
+      "source": "./units/pane-talk"
     }
   ]
 }
