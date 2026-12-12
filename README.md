@@ -22,7 +22,9 @@ Every call to a terminal is cut off after 3 seconds, so a stuck terminal cannot 
 
 ## Typing into a pane
 
-A line you type in a pane is sent to that subagent as a message, and shows once in the pane as `you: ...`. If it cannot be delivered, the pane says why. After the subagent has reported, a typed line is not sent.
+The pane is a small viewer: the log scrolls above, and an input line stays at the bottom. The log shows each tool call, what the subagent says (its replies, trimmed to a dozen lines), and the status. A line you enter is sent to the subagent as a message and shows as `you: ...`, followed by `(not delivered)` if it did not arrive, for instance because the subagent had finished. Once the subagent reports, the input locks.
+
+The viewer needs `perl` (any macOS or Linux has it). Without perl the pane only follows the log and cannot be typed into.
 
 ## When panes close
 

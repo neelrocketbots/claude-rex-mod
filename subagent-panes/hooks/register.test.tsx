@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-type Mode = { broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
+type Mode = { noRoot?: boolean; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -17,6 +17,9 @@ const world = (
     logs: new Map<string, string>(),
     inboxes: new Map<string, string>(),
     sent: [] as Array<{ to: unknown; text: string }>,
+    // what the subagent's transcript holds, oldest first
+    messages: [] as Array<Record<string, unknown>>,
+    asked: [] as unknown[],
     down: false,
   }
   let made = 0
@@ -37,6 +40,17 @@ const world = (
     node.block_id === block ? node.rect : node.split ? find(node.split.before, block) ?? find(node.split.after, block) : undefined
   on('env.get', (_: unknown, e: any) => ({ value: e.name in env ? env[e.name] : undefined }))
   on('session.id', () => ({ value: 's1' }))
+  on('session.cwd', () => ({ value: '/work/proj' }))
+  on('process.hookEnv', () => ({ value: mode.noRoot ? {} : { CLAUDE_PLUGIN_ROOT: ROOT } }))
+  on('session.messages', (_: unknown, e: any) => {
+    seen.asked.push({ agentId: e.agentId, after: e.after, last: e.last })
+    const from = e.after ? seen.messages.findIndex(m => m.uuid === e.after) + 1 : 0
+
+    return { value: seen.messages.slice(from) }
+  })
+  on('turn.step', async function* (_: unknown, e: any) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
   on('session.end', () => ({ sessionId: 's1' }))
   on('fs.write', (_: unknown, e: any) => {
     seen.logs.set(e.path, e.text)
@@ -51,6 +65,8 @@ const world = (
   })
   on('session.send', (_: unknown, e: any) => {
     seen.sent.push({ to: e.to, text: e.text })
+
+    if (mode.sent === 'throw') throw new Error('gone')
 
     return mode.sent ?? { isDelivered: true }
   })
@@ -104,6 +120,7 @@ const world = (
   return seen
 }
 
+const ROOT = '/plugins/sp'
 const HOME = { HOME: '/home/u' }
 const REX = { ...HOME, REX_BLOCK: 'block:me' }
 const TMUX = { ...HOME, TMUX: '/x/tmux-1/default,1,0', TMUX_PANE: '%1' }
@@ -129,7 +146,7 @@ test('in Rex, a subagent gets a pane beside the session and its calls are logged
   expect(split?.slice(0, 11)).toEqual([
     'rex', 'split', '-b', 'block:me', '--split=right', '--label', 'agent:Review totals.js', '--focus=false', '--json', '--', '/bin/sh',
   ])
-  expect(split?.slice(-3)).toEqual(['sh', LOG, INBOX])
+  expect(split?.slice(-4)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX])
   expect(logs.get(LOG)).toBe('Review totals.js\nhaiku-5-5\n\n→ Bash node --test\n')
 })
 
@@ -451,7 +468,7 @@ for (const [name, env] of [['Rex', REX], ['tmux', TMUX], ['iTerm2', ITERM]] as c
   })
 }
 
-test('the pane runs a reader that follows the log with echo off and appends typed lines to the inbox', async ($, on) => {
+test('the pane runs the viewer with perl, and a plain tail when perl or the script is missing', async ($, on) => {
   const { runs } = world(on, TMUX)
 
   await spawn($, 'one')
@@ -459,10 +476,20 @@ test('the pane runs a reader that follows the log with echo off and appends type
   const argv = runs.find(a => a[1] === 'split-window') as string[]
   const at = argv.indexOf('/bin/sh')
   expect(argv.slice(at, at + 2)).toEqual(['/bin/sh', '-c'])
-  expect(argv.slice(at + 3)).toEqual(['sh', LOG, INBOX])
-  expect(argv[at + 2]).toContain('stty -echo')
-  expect(argv[at + 2]).toContain('tail -n +1 -F "$1"')
-  expect(argv[at + 2]).toContain('>> "$2"')
+  expect(argv.slice(at + 3)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX])
+  expect(argv[at + 2]).toContain('command -v perl')
+  expect(argv[at + 2]).toContain('exec perl "$1" "$2" "$3"')
+  expect(argv[at + 2]).toContain('exec tail -n +1 -F "$2"')
+  expect(argv[at + 2]).not.toContain('stty')
+})
+
+test('without the mod folder the script path is empty, so the pane tails', async ($, on) => {
+  const { runs } = world(on, TMUX, undefined, { noRoot: true })
+
+  await spawn($, 'one')
+
+  const argv = runs.find(a => a[1] === 'split-window') as string[]
+  expect(argv.slice(-3)).toEqual(['', LOG, INBOX])
 })
 
 test('a line typed in a pane is sent once to that subagent and shown once as you: ...', async ($, on) => {
@@ -506,7 +533,7 @@ test('a line typed after the subagent reported sends nothing and says so in the 
   await clock.advance(1000)
 
   expect(seen.sent).toEqual([])
-  expect(seen.logs.get(LOG)).toContain('not sent: this subagent has already reported')
+  expect(seen.logs.get(LOG)).toContain('you: one more thing\n  (not delivered: the subagent had finished)')
 })
 
 test('a message the engine does not deliver is reported in the pane', async ($, on) => {
@@ -517,7 +544,7 @@ test('a message the engine does not deliver is reported in the pane', async ($, 
   seen.inboxes.set(INBOX, 'hello\n')
   await clock.advance(1000)
 
-  expect(seen.logs.get(LOG)).toContain('not sent: no such agent')
+  expect(seen.logs.get(LOG)).toContain('you: hello\n  (not delivered)\n')
 })
 
 test('the inbox goes with the pane', async ($, on) => {
@@ -529,4 +556,156 @@ test('the inbox goes with the pane', async ($, on) => {
   await clock.advance(20000)
 
   expect(runs).toContainEqual(['/bin/rm', '-f', LOG, INBOX])
+})
+
+const step = async ($: any, agentId: string) => {
+  // a streaming call: read to its end
+  for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1, agentId } as never)) void _
+}
+const said = (uuid: string, text: string, role = 'assistant', extra: Record<string, unknown> = {}) => ({ uuid, role, text, toolUses: [], ...extra })
+
+test('what the subagent says reaches the log once, as plain lines; user, tool-result and empty rows do not', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.messages.push(said('m1', 'do the task', 'user'), said('m2', 'Reading the file.\n\n\n\nThen the tests.'), said('m3', '', 'assistant', { toolUses: [{}] }))
+  seen.messages.push(said('m4', '', 'user', { toolResults: [{ text: 'secret output' }] }))
+  await step($, 'a1')
+  await clock.advance(0)
+  await step($, 'a1')
+  await clock.advance(0)
+  seen.messages.push(said('m5', 'Second thought.'))
+  await step($, 'a1')
+  await clock.advance(0)
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\nReading the file.\n\nThen the tests.\nSecond thought.\n')
+  // the first read takes the transcript, later ones go on from the last row seen
+  expect(seen.asked).toEqual([
+    { agentId: 'a1', after: undefined, last: 4096 },
+    { agentId: 'a1', after: 'm4', last: undefined },
+    { agentId: 'a1', after: 'm4', last: undefined },
+  ])
+})
+
+test('an agent with no pane is not read', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, HOME)
+
+  await step($, 'a1')
+  await clock.advance(0)
+
+  expect(seen.asked).toEqual([])
+})
+
+test('a reply is cut to 12 lines and 1200 characters, and its lines to 240', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.messages.push(said('m1', Array.from({ length: 20 }, (_, i) => 'line ' + i).join('\n')))
+  await step($, 'a1')
+  await clock.advance(0)
+  const lines = (seen.logs.get(LOG) as string).split('\n').slice(3, -1)
+  expect(lines).toEqual([...Array.from({ length: 11 }, (_, i) => 'line ' + i), 'line 11…'])
+
+  seen.messages.push(said('m2', ('x'.repeat(100) + '\n').repeat(11) + 'y'.repeat(100)))
+  await step($, 'a1')
+  await clock.advance(0)
+  const second = (seen.logs.get(LOG) as string).split('\n').slice(15, -1).join('\n')
+  expect(second.length).toBeLessThanOrEqual(1201)
+  expect(second.endsWith('…')).toBe(true)
+
+  seen.messages.push(said('m3', 'z'.repeat(500)))
+  await step($, 'a1')
+  await clock.advance(0)
+  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('z'.repeat(239) + '…')
+})
+
+test('a reply line that looks like the viewer\'s own markers is indented', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.messages.push(said('m1', '✓ all done\nyou: me'))
+  await step($, 'a1')
+  await clock.advance(0)
+
+  expect(seen.logs.get(LOG)).toContain('\n ✓ all done\n you: me\n')
+})
+
+test('the report is not shown twice when it is the last thing the subagent said', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.messages.push(said('m1', 'All good.\n'))
+  await step($, 'a1')
+  await clock.advance(0)
+  await report($, 'a1', 'completed', 'All good.')
+  await clock.advance(0)
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\nAll good.\n\n✓ completed\n')
+})
+
+test('the last message is read at the report, and a report that differs is shown after the status', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.messages.push(said('m1', 'Last words.'))
+  await report($, 'a1', 'completed', 'The summary.')
+  await clock.advance(0)
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\nLast words.\n\n✓ completed\n\nThe summary.\n')
+})
+
+test('the status lines are exactly ✓ completed, ✓ stopped and ✗ failed', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  for (const name of ['one', 'two', 'three']) await spawn($, name)
+
+  await report($, 'a1', 'completed', '')
+  await report($, 'a2', 'stopped', '')
+  await report($, 'a3', 'failed', '')
+  await clock.advance(0)
+
+  expect(seen.logs.get(LOG)).toContain('\n✓ completed\n')
+  expect(seen.logs.get(DIR + 'a2.log')).toContain('\n✓ stopped\n')
+  expect(seen.logs.get(DIR + 'a3.log')).toContain('\n✗ failed\n')
+})
+
+test('a send that throws is shown as not delivered', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, undefined, { sent: 'throw' })
+  await spawn($, 'one')
+
+  seen.inboxes.set(INBOX, 'hi\n')
+  await clock.advance(1000)
+
+  expect(seen.logs.get(LOG)).toContain('you: hi\n  (not delivered)\n')
+})
+
+test('paths under the session directory are shown relative and ones under HOME as ~/', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  await $.tool.call({ tool: 'Read', file_path: '/work/proj/src/a.ts', agentId: 'a1' })
+  await $.tool.call({ tool: 'Bash', command: 'ls /home/u/.config /work/proj && cat /work/projx/b', agentId: 'a1' })
+  await clock.advance(0)
+
+  expect(seen.logs.get(LOG)).toContain('→ Read src/a.ts\n')
+  expect(seen.logs.get(LOG)).toContain('→ Bash ls ~/.config . && cat /work/projx/b\n')
+})
+
+test('a log line is cut at 240 characters', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.inboxes.set(INBOX, 'q'.repeat(400) + '\n')
+  await clock.advance(1000)
+
+  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('you: ' + 'q'.repeat(234) + '…')
 })

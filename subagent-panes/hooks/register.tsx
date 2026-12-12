@@ -7,22 +7,71 @@ const POLL_MS = 1000
 // Every terminal call, and every process a spawn waits on, is held to this.
 const LIMIT = { timeoutMs: 3000 }
 
-// What the pane runs: the log is followed in the background with the terminal's echo off
-// (the typed line is shown once, as the "you: ..." line in the log), and every line typed
-// is appended to the inbox, which the poll reads. The tail stops when the reader ends.
-const READER =
-  'stty -echo 2>/dev/null; tail -n +1 -F "$1" & t=$!; trap \'kill $t; stty echo 2>/dev/null\' EXIT; while IFS= read -r line; do printf "%s\\n" "$line" >> "$2"; done'
+// What the pane runs, in one shell so no extra process is needed per spawn: the viewer
+// (bin/pane.pl: the log, an input line that appends to the inbox) when perl and the script
+// are there, else a plain tail of the log, which cannot be typed into.
+const PANE_COMMAND =
+  'if command -v perl >/dev/null 2>&1 && [ -f "$1" ]; then exec perl "$1" "$2" "$3"; else exec tail -n +1 -F "$2"; fi'
+const MAX_LINE = 240
+const MAX_REPLY_LINES = 12
+const MAX_REPLY_CHARS = 1200
 
 type Status = 'completed' | 'failed' | 'stopped'
-type Pane = { pane: string; log: string; inbox: string; terminal: Terminal; handled: number }
+type Pane = {
+  pane: string
+  log: string
+  inbox: string
+  terminal: Terminal
+  handled: number
+  root: string
+  home: string
+  // The uuid of the last message of the agent read, and the last text shown from it.
+  after?: string
+  lastText: string
+}
 
 const short = (model?: string) => (model ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
 
 // One line for a tool call: the tool and the argument a person would look for.
-const line = (e: Record<string, unknown>) => {
+const line = (e: Record<string, unknown>, pane: Pick<Pane, 'root' | 'home'>) => {
   const arg = e.command ?? e.file_path ?? e.pattern ?? e.description ?? e.url ?? e.query ?? ''
 
-  return (String(e.tool) + ' ' + String(arg).replace(/\s+/g, ' ')).trim().slice(0, 120)
+  return (String(e.tool) + ' ' + shorten(String(arg).replace(/\s+/g, ' '), pane)).trim().slice(0, 120)
+}
+
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+// A path under the session's directory is written relative to it, one under HOME as ~/...
+export const shorten = (text: string, dirs: { root: string; home: string }) => {
+  let out = text
+  if (dirs.root.length > 1) out = out.split(dirs.root + '/').join('').replace(new RegExp(escape(dirs.root) + '(?![\\w./-])', 'g'), '.')
+  if (dirs.home.length > 1) out = out.split(dirs.home + '/').join('~/').replace(new RegExp(escape(dirs.home) + '(?![\\w./-])', 'g'), '~')
+
+  return out
+}
+
+const cap = (text: string) => (text.length > MAX_LINE ? text.slice(0, MAX_LINE - 1) + '…' : text)
+
+// A model's line must not pass for one of the viewer's own: it keys on the first characters.
+const plain = (text: string) => (/^(✓|✗|→|you: )/.test(text) ? ' ' + text : text)
+
+// What a subagent said, kept to a few lines: one blank line at most between others.
+const clip = (text: string) => {
+  const lines: string[] = []
+  for (const raw of text.replace(/\r/g, '').split('\n')) {
+    const row = raw.trimEnd()
+    if (row === '' && (lines.length === 0 || lines[lines.length - 1] === '')) continue
+    lines.push(row)
+  }
+  while (lines[lines.length - 1] === '') lines.pop()
+  let out = lines.slice(0, MAX_REPLY_LINES).join('\n')
+  let cut = lines.length > MAX_REPLY_LINES
+  if (out.length > MAX_REPLY_CHARS) {
+    out = out.slice(0, MAX_REPLY_CHARS)
+    cut = true
+  }
+
+  return (cut ? out + '…' : out).split('\n').map(row => plain(cap(row))).join('\n')
 }
 
 // Module state: a reload forgets the panes that are open, which then stay until closed by hand.
@@ -47,7 +96,27 @@ const sysOf = ($: EngineInterface): Sys => ({
 const append = async ($: EngineInterface, agentId: string, text: string) => {
   const pane = held.get(agentId)
   if (!pane) return
-  await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], text + '\n').catch(() => undefined)
+  const capped = text.split('\n').map(cap).join('\n')
+  await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], capped + '\n').catch(() => undefined)
+}
+
+// What the agent has said since the last read: each new assistant text, as plain lines.
+// Tool calls (the arrow lines cover them), user and tool-result rows, and thinking are left out.
+const pull = async ($: EngineInterface, agentId: string) => {
+  const pane = held.get(agentId)
+  if (!pane) return
+  const found = await $.session.messages(pane.after ? { agentId, after: pane.after } : { agentId, last: 4096 })
+  if (!Array.isArray(found)) return
+  const said: string[] = []
+  for (const message of found) {
+    if (message.uuid) pane.after = message.uuid
+    if (message.role !== 'assistant') continue
+    const text = clip(message.text ?? '')
+    if (!text) continue
+    pane.lastText = message.text.trim()
+    said.push(text)
+  }
+  if (said.length) await append($, agentId, said.join('\n'))
 }
 
 const removeFiles = async ($: EngineInterface, pane: Pane) => {
@@ -71,11 +140,11 @@ const poll = async ($: EngineInterface) => {
       for (const typed of fresh) {
         if (typed.trim() === '') continue
         if (reported.has(agentId)) {
-          await append($, agentId, 'not sent: this subagent has already reported')
+          await append($, agentId, 'you: ' + typed + '\n  (not delivered: the subagent had finished)')
           continue
         }
         const sent = await $.session.send({ to: { agentId }, text: typed }).catch(() => undefined)
-        await append($, agentId, sent?.isDelivered ? 'you: ' + typed : 'not sent: ' + (sent?.reason ?? 'the subagent did not answer'))
+        await append($, agentId, 'you: ' + typed + (sent?.isDelivered ? '' : '\n  (not delivered)'))
       }
     }
   } catch {
@@ -107,15 +176,18 @@ const open = async ($: EngineInterface, off: boolean, input: { agentId: string; 
   const log = dir + '/' + input.agentId + '.log'
   const inbox = dir + '/' + input.agentId + '.in'
   // Only the person may read what the subagents did.
+  // The viewer script is in the mod's own folder; without it the pane only tails.
+  const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
+  const script = env.CLAUDE_PLUGIN_ROOT ? env.CLAUDE_PLUGIN_ROOT + '/bin/pane.pl' : ''
   await sys.run(['/bin/mkdir', '-p', '-m', '700', dir])
   await $.fs.write(log, input.title + '\n' + short(input.model) + '\n\n')
-  const pane = await terminal.split(place, 'agent:' + input.title.slice(0, 40), ['/bin/sh', '-c', READER, 'sh', log, inbox])
+  const pane = await terminal.split(place, 'agent:' + input.title.slice(0, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, log, inbox])
   if (!pane) {
     await sys.run(['/bin/rm', '-f', log])
 
     return
   }
-  held.set(input.agentId, { pane, log, inbox, terminal, handled: 0 })
+  held.set(input.agentId, { pane, log, inbox, terminal, handled: 0, root: await $.session.cwd().catch(() => ''), home, lastText: '' })
   poller ??= $.clock.every(POLL_MS, () => void poll($))
 }
 
@@ -151,8 +223,9 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     const result = await next(e)
     const agentId = e.agentId
-    if (!off && agentId) {
-      const text = '→ ' + line(e as unknown as Record<string, unknown>)
+    const pane = agentId ? held.get(agentId) : undefined
+    if (!off && agentId && pane) {
+      const text = '→ ' + line(e as unknown as Record<string, unknown>, pane)
       later(() => append($, agentId, text))
     }
 
@@ -165,16 +238,28 @@ export const register: Register = (on, options) => {
     const status = e.status
     // Only an agent with a pane has a status to remember.
     if (held.has(agentId)) reported.set(agentId, status)
-    const text = '\n' + (status === 'completed' ? '✓ ' : '✗ ') + status + '\n\n' + e.text
     later(async () => {
       // An agent with no pane has nothing to show or to close.
-      if (!held.has(agentId)) return
-      await append($, agentId, text)
+      const pane = held.get(agentId)
+      if (!pane) return
+      // The last thing it said, so the report below is not shown a second time.
+      await pull($, agentId).catch(() => undefined)
+      const same = pane.lastText !== '' && pane.lastText === String(e.text ?? '').trim()
+      await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same ? '' : '\n\n' + clip(String(e.text ?? ''))))
       // Left open long enough to read, then closed. A failed one is left for the person.
       if (status !== 'failed') $.clock.after(CLOSE_AFTER_MS, () => void closeAgent($, agentId).catch(() => undefined))
     })
 
     return report
+  })
+
+  // What the agent says is read after each step of its loop, detached like the rest.
+  on('turn.step', async function* ($, e, next) {
+    const result = yield* next(e)
+    const agentId = e.agentId
+    if (!off && agentId && held.has(agentId)) later(() => pull($, agentId))
+
+    return result
   })
 
   // Awaited, since the mod's $ answers only until this hook returns. Panes close all at
