@@ -1,4 +1,4 @@
-# claude-rex-mods
+# claude-subagent-mods
 
 Ten small mods for Claude Code. They show what your subagents are doing and let you control them: a live list, a terminal pane for each one, model defaults, cost, alerts and Git worktrees. Each mod is a unit. You install the ones you want, and each works alone unless the table says it needs another.
 
@@ -9,13 +9,13 @@ Ten small mods for Claude Code. They show what your subagents are doing and let 
 In Claude Code:
 
 ```
-/plugin install <unit> --marketplace neelrocketbots/claude-rex-mods
+/plugin install <unit> --marketplace neelrocketbots/claude-subagent-mods
 ```
 
 From a shell:
 
 ```
-claude plugin install <unit> --marketplace neelrocketbots/claude-rex-mods
+claude plugin install <unit> --marketplace neelrocketbots/claude-subagent-mods
 ```
 
 The installer then asks two things:
