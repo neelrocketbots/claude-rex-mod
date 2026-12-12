@@ -1,7 +1,7 @@
 # subagent-panes
 
-[![Release](https://img.shields.io/github/v/release/neelrocketbots/claude-subagent-mods)](https://github.com/neelrocketbots/claude-subagent-mods/releases/latest)
-[![License](https://img.shields.io/github/license/neelrocketbots/claude-subagent-mods)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/neelrocketbots/claude-subagent-panes)](https://github.com/neelrocketbots/claude-subagent-panes/releases/latest)
+[![License](https://img.shields.io/github/license/neelrocketbots/claude-subagent-panes)](LICENSE)
 
 A Claude Code mod that opens a terminal pane for each subagent, laid out like Claude Code's own view of one.
 
@@ -10,8 +10,8 @@ A Claude Code mod that opens a terminal pane for each subagent, laid out like Cl
 ## Install
 
 ```
-claude plugin marketplace add neelrocketbots/claude-subagent-mods
-claude plugin install subagent-panes@claude-subagent-mods
+claude plugin marketplace add neelrocketbots/claude-subagent-panes
+claude plugin install subagent-panes@claude-subagent-panes
 ```
 
 ## Terminals
@@ -26,16 +26,17 @@ When the window has no room for another readable pane, a new subagent's pane tak
 
 ## What a pane shows
 
-Its replies, each tool call with the start of its result, lines you typed, and the status:
+The same view Claude Code gives of a subagent: the task at the top, the subagent's replies, and between them one dim line summing up its tool calls, which grows as calls are made. Lines you typed and the status follow. While the subagent runs, a row above the input line shows how long it has run and its tokens, and turns into `Done in ...` when it finishes.
 
 ```
 Inspect coupon.js
 haiku-5-5
 
+┃ Count the lines in coupon.js and tell me.
+
 ⏺ I'm counting the lines in coupon.js first.
 
-⏺ Bash(wc -l coupon.js)
-  ⎿  16 coupon.js
+  Ran 1 shell command
 
 > stop after this file
 
@@ -44,9 +45,11 @@ haiku-5-5
 coupon.js has 16 lines.
 ```
 
+The task is cut to 8 lines. With the `detail` option set to `full`, each tool call is listed with the start of its result instead of the summary line.
+
 ## Typing into a pane
 
-An input line stays at the bottom of the pane. What you enter is sent to the subagent as a message and shows as `> ...`, with `(not delivered)` under it if it did not arrive. Once the subagent reports, the input locks. Typing needs `perl`; without it the pane only follows the log.
+An input line stays at the bottom of the pane, addressed as `Message @<name>…` with the subagent's name, else its agent type (`message this subagent` if it has neither). What you enter is sent to the subagent as a message and shows as `> ...`, with `(not delivered)` under it if it did not arrive. Once the subagent reports, the input locks. Typing needs `perl`; without it the pane only follows the log.
 
 ## When panes close
 
@@ -54,7 +57,7 @@ A pane closes 20 seconds after its subagent reports `completed` or `stopped` (or
 
 ## Off switches and limits
 
-Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`. Changing the option reloads the mod; panes open at that moment are left for you to close. Run for real in Rex only: tmux and iTerm2 have run against fakes, and tmux below 3.0 has not been tried.
+The `detail` option is `summary` (the default) or `full`. Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`. Changing the option reloads the mod; panes open at that moment are left for you to close. Run for real in Rex only: tmux and iTerm2 have run against fakes, and tmux below 3.0 has not been tried.
 
 ## Development and licence
 

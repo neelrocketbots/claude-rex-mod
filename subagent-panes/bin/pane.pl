@@ -7,14 +7,33 @@ die "usage: pane.pl LOG INBOX\n" unless defined $inbox;
 $| = 1; binmode(STDOUT); binmode(STDIN);
 my $tty = -t STDIN;
 system('stty', '-echo', '-icanon', '-isig', 'min', '0', 'time', '0') if $tty;
-my ($R, $C, $tiny) = (24, 80, 0);
+my ($R, $C, $tiny, $H) = (24, 80, 0, 20);   # $H: rows of the scrolling area
+my ($lastg, $lastneed, $name) = (undef, 0, defined $ARGV[2] ? $ARGV[2] : '');
+$name =~ s/[\x00-\x1f\x7f]//g; ($name) = $name =~ /^(\S*)/; { my $u = decode('UTF-8', $name, Encode::FB_DEFAULT); $name = encode('UTF-8', substr($u, 0, 30)) }
+my $ask = $name ne '' ? "Message \@$name\xe2\x80\xa6" : 'message this subagent';
+my ($t0, $tend, $tok, $tick, $last) = (undef, undef, 0, 0, '');   # status row: first seen, finished at, tokens, last drawn second, last status text
 my ($buf, $state, $resized, $used, $n, $res) = ('', 'live', 1, 0, 0, 0);   # state: live | done | gone
 my ($fh, $part, @seen) = (undef, '');
 $SIG{WINCH} = sub { $resized = 1 };
 sub leave { print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
 $SIG{TERM} = $SIG{HUP} = \&leave;
 
-sub size { my $s = `stty size 2>/dev/null`; ($R, $C) = ($1, $2) if $s =~ /(\d+)\s+(\d+)/; $tiny = $R < 6 ? 1 : 0; $R = 6 if $R < 6; $C = 20 if $C < 20 }
+sub size { my $s = `stty size 2>/dev/null`; ($R, $C) = ($1, $2) if $s =~ /(\d+)\s+(\d+)/; $tiny = $R < 6 ? 1 : 0; $R = 6 if $R < 6; $C = 20 if $C < 20; $H = $R - 2 - ($tiny ? 0 : 1) }
+sub dur { my $s = int($_[0]); $s < 60 ? "${s}s" : $s < 3600 ? sprintf('%dm %02ds', $s / 60, $s % 60) : sprintf('%dh %02dm', $s / 3600, ($s % 3600) / 60) }
+sub tokfmt { my $n = $_[0]; $n >= 1e6 ? sprintf('%.1fM', $n / 1e6) : $n >= 1000 ? sprintf('%.1fk', $n / 1000) : $n }
+# The row above the rule: how long the subagent has run and its tokens; dim once it has finished.
+sub status {
+  return if $tiny or !defined $t0;
+  my $over = $state ne 'live';
+  my $end = defined $tend ? $tend : time;
+  my $text = $over ? ($state eq 'done' ? 'Done in ' : 'Stopped after ') . dur($end - $t0) . ($tok ? " \xc2\xb7 " . tokfmt($tok) . ' tokens' : '')
+    : "\xe2\x9c\xbb Working\xe2\x80\xa6 (" . dur($end - $t0) . ($tok ? " \xc2\xb7 \xe2\x86\x93 " . tokfmt($tok) . ' tokens' : '') . ')';
+  $text = decode('UTF-8', $text, Encode::FB_DEFAULT); $text = substr($text, 0, $C - 1) . "\x{2026}" if length($text) > $C; $text = encode('UTF-8', $text);
+  $tick = int(time);
+  return if $text eq $last and $over;
+  $last = $text;
+  print "\e7\e[" . ($R - 2) . ";1H\e[2K\e[" . ($over ? '2' : '33') . "m$text\e[0m\e8";
+}
 # A line's width in terminal columns: wide East Asian characters and emoji count 2, combining marks 0.
 sub cols {
   my $w = 0;
@@ -28,18 +47,22 @@ sub cols {
 }
 sub input {
   return if $tiny;
+  status();
   my $rule = "\e[2m" . ("\xe2\x94\x80" x $C) . "\e[0m";
   my $line;
   if ($state ne 'live') { $line = "\e[2m" . ($state eq 'done' ? 'finished' : 'session ended') . " \xc2\xb7 close this pane when you have read it\e[0m" }
-  elsif ($buf eq '') { $line = "\e[36m\xe2\x80\xba\e[0m \e[2mmessage this subagent\e[0m\e[" . $R . ";3H" }
+  elsif ($buf eq '') { $line = "\e[36m\xe2\x80\xba\e[0m \e[2m$ask\e[0m\e[" . $R . ";3H" }
   else { my $t = decode('UTF-8', $buf, Encode::FB_DEFAULT); $t = substr($t, -($C - 3)) if length($t) > $C - 3; $line = "\e[36m\xe2\x80\xba\e[0m " . encode('UTF-8', $t) }
   print "\e[" . ($R - 1) . ";1H\e[2K$rule\e[$R;1H\e[2K$line";
 }
-sub frame { size(); print "\e[r\e[H\e[2J\e[3J" . ($tiny ? '' : "\e[1;" . ($R - 2) . "r"); ($used, $n, $res) = (0, 0, 0); show($_) for @seen; input() }
+sub frame { size(); print "\e[r\e[H\e[2J\e[3J" . ($tiny ? '' : "\e[1;" . $H . "r"); ($used, $n, $res) = (0, 0, 0); ($last, $lastg) = ('', undef); replay($_) for @seen; input() }
+# A group line: dim, with a failure count in red.
+sub gpaint { my ($l) = @_; $res = 0; return "\e[2m$1\e[0m\e[31m$2\e[0m" if $l =~ /^(.*?)( \xc2\xb7 \d+ failed)$/; "\e[2m$l\e[0m" }
 sub paint {
   my ($l) = @_; $n++;
   return "\e[1m$l\e[0m" if $n == 1;
   return "\e[2m$l\e[0m" if $n == 2;
+  if ($l =~ /^\xe2\x94\x83(?: |$)/) { $res = 0; return "\e[2m$l\e[0m" }
   my $was = $res; $res = 0;
   if ($l =~ /^\xe2\x8f\xba ([\w-]+)(\(.*|)$/) { return "\e[32m\xe2\x8f\xba\e[0m \e[1m$1\e[0m$2" }
   return "\e[97m\xe2\x8f\xba\e[0m " . substr($l, 4) if $l =~ /^\xe2\x8f\xba /;
@@ -53,22 +76,70 @@ sub paint {
   return $l;
 }
 sub show {
-  my ($l) = @_;
+  my ($l, $gid) = @_;
   # The mod strips these already; a second guard before paint adds its own colours.
   $l =~ s/\e[\]P_^X][^\a\e\n]*(?:\a|\e\\)?//g; $l =~ s/\e\[[0-?]*[ -\/]*[@-~]?//g; $l =~ s/\e[ -\/]*[0-~]?//g;
   { my $u = decode('UTF-8', $l, sub { '' }); $u =~ s/[\x{80}-\x{9f}]//g; $l = encode('UTF-8', $u) } $l =~ s/[\x00-\x08\x0b-\x1f\x7f]//g;
   my $w = cols(decode('UTF-8', $l, Encode::FB_DEFAULT)); my $need = $w ? int(($w - 1) / $C) + 1 : 1;
-  my $out = paint($l);
+  my $out = defined $gid ? gpaint($l) : paint($l);
+  ($lastg, $lastneed) = ($gid, $need);
   if ($tiny) { print "$out\n"; return }
-  if ($used + $need <= $R - 2) { print "\e[" . ($used + 1) . ";1H$out"; $used += $need }
-  else { $used = $R - 2; print "\e[" . ($R - 2) . ";1H\n$out" }
+  if ($used + $need <= $H) { print "\e[" . ($used + 1) . ";1H$out"; $used += $need }
+  else { $used = $H; print "\e[" . $H . ";1H\n$out" }
+}
+# The task block: each line wrapped at the pane width behind a bar, the block cut to 8 display rows.
+sub wrap {
+  my ($t, $w) = @_; my ($cur, $cw, @rows) = ('', 0);
+  for my $ch (split //, decode('UTF-8', $t, Encode::FB_DEFAULT)) {
+    my $x = cols($ch);
+    if ($cw + $x > $w and $cw > 0) { push @rows, $cur; ($cur, $cw) = ('', 0) }
+    $cur .= $ch; $cw += $x;
+  }
+  push @rows, $cur;
+  map { encode('UTF-8', $_) } @rows;
+}
+sub block {
+  my $w = $C - 2; my @rows;
+  for my $l (@_) {
+    $l =~ s/\e[\]P_^X][^\a\e\n]*(?:\a|\e\\)?//g; $l =~ s/\e\[[0-?]*[ -\/]*[@-~]?//g; $l =~ s/\e[ -\/]*[0-~]?//g;
+    { my $u = decode('UTF-8', $l, sub { '' }); $u =~ s/[\x{80}-\x{9f}]//g; $l = encode('UTF-8', $u) } $l =~ s/[\x00-\x08\x0b-\x1f\x7f]//g;
+    (my $t = $l) =~ s/^\xe2\x94\x83 ?//;
+    push @rows, map { "\xe2\x94\x83 $_" } wrap($t, $w);
+  }
+  splice(@rows, 7, @rows - 7, "\xe2\x94\x83 \xe2\x80\xa6 +" . (@rows - 7) . " lines") if @rows > 8;
+  show($_) for @rows;
+}
+# A saved line: a group line (marker, id, space, text) or a plain one.
+sub replay { my ($e) = @_; if (ref $e) { block(@$e) } elsif ($e =~ /^\x01(\S+) (.*)$/s) { show($2, $1) } else { show($e) } }
+# A group line: replaces the last line with its id, in place when that is the last one shown.
+sub group {
+  my ($id, $text) = @_;
+  my $entry = "\x01$id $text";
+  my ($i) = grep { index($seen[$_], "\x01$id ") == 0 } reverse 0 .. $#seen;
+  if (!defined $i) { push @seen, $entry; shift @seen if @seen > 2000; replay($entry); return }
+  $seen[$i] = $entry;
+  return if $tiny;
+  if ($i == $#seen and defined $lastg and $lastg eq $id and $lastneed == 1 and $used > 0) {
+    my $keep = $n; print "\e[" . $used . ";1H\e[2K"; $used--; show($text, $id); $n = $keep; return
+  }
+  frame();
 }
 sub pull {
-  if (!$fh) { return unless -e $log; open($fh, '<', $log) or do { undef $fh; return }; binmode($fh) }
+  if (!$fh) { return unless -e $log; open($fh, '<', $log) or do { undef $fh; return }; binmode($fh); $t0 = time unless defined $t0 }
   elsif (!-e $log) { $state = 'gone' if $state ne 'gone'; return 1 }
   seek($fh, 0, 1); my $got = 0;
   while (sysread($fh, my $chunk, 65536)) { $part .= $chunk; $got = 1 }
-  while ($part =~ s/^([^\n]*)\n//) { push @seen, $1; shift @seen if @seen > 2000; show($1) }
+  my @blk;
+  my $flush = sub { if (@blk) { push @seen, [@blk]; shift @seen if @seen > 2000; block(@blk); @blk = () } };
+  while ($part =~ s/^([^\n]*)\n//) {
+    my $ln = $1;
+    if ($ln =~ /^\xe2\x94\x83(?: |$)/) { push @blk, $ln; next }
+    $flush->();
+    if ($ln =~ /^\x02/) { $tok = $1 if $ln =~ /^\x02tokens (\d+)\s*$/; next }
+    if ($ln =~ /^\x01(\S+) (.*)$/s) { group($1, $2); next }
+    push @seen, $ln; shift @seen if @seen > 2000; show($ln);
+  }
+  $flush->();
   return $got;
 }
 sub key {
@@ -89,6 +160,8 @@ sub key {
 while (1) {
   if ($resized) { $resized = 0; frame() }
   my $dirty = pull();
+  if ($state ne 'live' and !defined $tend) { $tend = time; $dirty = 1 }
+  if (int(time) != $tick) { status() }
   my $rin = ''; vec($rin, fileno(STDIN), 1) = 1;
   if (select(my $rout = $rin, undef, undef, 0.1)) {
     my $r = sysread(STDIN, my $bytes, 4096);
