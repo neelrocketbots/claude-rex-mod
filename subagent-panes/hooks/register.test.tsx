@@ -32,6 +32,8 @@ const world = (
     // while set, writing the log of this agent answers only once it settles
     writeGate: undefined as undefined | { path: string; wait: Promise<void> },
     down: false,
+    // while set, each turn step reports this many output tokens
+    stepOutput: undefined as undefined | number,
   }
   let made = 0
   let layout: any = { rect: [0, 0, 1, 1], block_id: 'block:me' }
@@ -61,7 +63,7 @@ const world = (
   })
   on('turn.step', async function* (_: unknown, e: any) {
     if (seen.stepGate) await seen.stepGate
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: seen.stepOutput === undefined ? null : { model: 'm', input_tokens: 9, output_tokens: seen.stepOutput } }
   })
   on('session.end', () => ({ sessionId: 's1' }))
   on('fs.write', (_: unknown, e: any) => {
@@ -160,7 +162,7 @@ const ITERM = { ...HOME, TERM_PROGRAM: 'iTerm.app', ITERM_SESSION_ID: 'w0t0p0:GU
 const settle = async () => {
   for (let i = 0; i < 25; i++) await new Promise(resolve => (globalThis as any).setTimeout(resolve, 0))
 }
-const spawnOnly = ($: any, description: string) => $.agent.spawn({ prompt: 'x', description } as never)
+const spawnOnly = ($: any, description: string) => $.agent.spawn({ prompt: '', description } as never)
 const spawn = async ($: any, description: string) => {
   const started = await spawnOnly($, description)
   await settle()
@@ -175,7 +177,7 @@ const INBOX = DIR + 'a1.in'
 const splits = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[1] === 'split').map(argv => argv[3] + ' ' + argv[4])
 const closed = (runs: string[][], argv0: string) => runs.filter(argv => argv.join(' ') === argv0).length
 
-test('in Rex, a subagent gets a pane beside the session and its calls are logged there', async ($, on) => {
+test('in Rex, a subagent gets a pane beside the session and its calls are logged there', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const { runs, logs } = world(on, REX)
 
@@ -187,7 +189,7 @@ test('in Rex, a subagent gets a pane beside the session and its calls are logged
   expect(split?.slice(0, 11)).toEqual([
     'rex', 'split', '-b', 'block:me', '--split=right', '--label', 'agent:Review totals.js', '--focus=false', '--json', '--', '/bin/sh',
   ])
-  expect(split?.slice(-4)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX])
+  expect(split?.slice(-5)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX, ''])
   expect(logs.get(LOG)).toBe('Review totals.js\nhaiku-5-5\n\n⏺ Bash(node --test)\n')
 })
 
@@ -530,7 +532,7 @@ test('the pane runs the viewer with perl, and a plain tail when perl or the scri
   const argv = runs.find(a => a[1] === 'split-window') as string[]
   const at = argv.indexOf('/bin/sh')
   expect(argv.slice(at, at + 2)).toEqual(['/bin/sh', '-c'])
-  expect(argv.slice(at + 3)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX])
+  expect(argv.slice(at + 3)).toEqual(['sh', ROOT + '/bin/pane.pl', LOG, INBOX, ''])
   expect(argv[at + 2]).toContain('command -v perl')
   expect(argv[at + 2]).toContain('exec perl "$1" "$2" "$3"')
   expect(argv[at + 2]).toContain('exec tail -n +1 -F "$2"')
@@ -543,7 +545,7 @@ test('without the mod folder the script path is empty, so the pane tails', async
   await spawn($, 'one')
 
   const argv = runs.find(a => a[1] === 'split-window') as string[]
-  expect(argv.slice(-3)).toEqual(['', LOG, INBOX])
+  expect(argv.slice(-4)).toEqual(['', LOG, INBOX, ''])
 })
 
 test('a line typed in a pane is sent once to that subagent and shown once as > ...', async ($, on) => {
@@ -740,7 +742,7 @@ test('a send that throws is shown as not delivered', async ($, on) => {
   expect(seen.logs.get(LOG)).toContain('> hi\n  (not delivered)\n')
 })
 
-test('paths under the session directory are shown relative and ones under HOME as ~/', async ($, on) => {
+test('paths under the session directory are shown relative and ones under HOME as ~/', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
@@ -753,7 +755,7 @@ test('paths under the session directory are shown relative and ones under HOME a
   expect(seen.logs.get(LOG)).toContain('⏺ Bash(ls ~/.config /work/proj && cat /work/projx/b)\n')
 })
 
-test('a cd into the session directory is dropped from a command, and the directory keeps its ~/ form', async ($, on) => {
+test('a cd into the session directory is dropped from a command, and the directory keeps its ~/ form', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX, undefined, { cwd: '/home/u/Dev/proj' })
   await spawn($, 'one')
@@ -773,7 +775,7 @@ test('a cd into the session directory is dropped from a command, and the directo
   expect(log).toContain('⏺ Bash(ls ~/Dev/proj ~/Dev/projx)\n')
 })
 
-test('a log line is cut at 240 characters', async ($, on) => {
+test('a log line is cut at 240 characters', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
@@ -786,7 +788,7 @@ test('a log line is cut at 240 characters', async ($, on) => {
 
 const call = ($: any, input: Record<string, unknown>) => $.tool.call({ agentId: 'a1', ...input } as never)
 
-test('a tool result is written under its call: up to three lines, then how many more', async ($, on) => {
+test('a tool result is written under its call: up to three lines, then how many more', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = (e: any) => (e.tool === 'Read' ? { result: {}, text: 'a\nb\nc\nd' } : { result: {}, text: '16 coupon.js\nsecond\nthird\nfourth\nfifth\n' })
@@ -801,7 +803,7 @@ test('a tool result is written under its call: up to three lines, then how many 
   )
 })
 
-test('a failed or denied call shows its first error line, and an empty result nothing', async ($, on) => {
+test('a failed or denied call shows its first error line, and an empty result nothing', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = (e: any) => (e.tool === 'Bash' ? { result: {}, isError: true, text: 'no such file\nmore' } : e.tool === 'Edit' ? { deny: 'not allowed' } : { result: {}, text: '' })
@@ -818,7 +820,7 @@ test('a failed or denied call shows its first error line, and an empty result no
   expect(log.endsWith('⏺ Glob(*.ts)\n')).toBe(true)
 })
 
-test('a failed call drops the wrapper tags, and shows up to two more lines then how many are left', async ($, on) => {
+test('a failed call drops the wrapper tags, and shows up to two more lines then how many are left', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = (e: any) =>
@@ -836,7 +838,7 @@ test('a failed call drops the wrapper tags, and shows up to two more lines then 
   expect(log).not.toContain('tool_use_error')
 })
 
-test('Write and Edit results say what was written, and a file-state note is cut from any other result', async ($, on) => {
+test('Write and Edit results say what was written, and a file-state note is cut from any other result', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = (e: any) =>
@@ -856,7 +858,7 @@ test('Write and Edit results say what was written, and a file-state note is cut 
   expect(log).toContain('⏺ Grep(a)\n  ⎿  found src/a.ts\n')
 })
 
-test('parallel calls: the later one is held until its result, so each result sits under its own call', async ($, on) => {
+test('parallel calls: the later one is held until its result, so each result sits under its own call', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = (e: any) => ({ result: {}, text: 'out of ' + e.tool })
@@ -881,7 +883,7 @@ const gated = (seen: ReturnType<typeof world>) => {
   return (name: string) => open.get(name)?.()
 }
 
-test('a call that starts while another runs is held until its result, or 2000 ms', async ($, on) => {
+test('a call that starts while another runs is held until its result, or 2000 ms', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   const release = gated(seen)
@@ -909,7 +911,7 @@ test('a call that starts while another runs is held until its result, or 2000 ms
   expect(seen.logs.get(LOG)).toContain('\n  ⎿  Read(a.md): Read 1 lines\n  ⎿  Bash(sleep 5): done sleep 5\n')
 })
 
-test('a held call is written with its result when that comes first', async ($, on) => {
+test('a held call is written with its result when that comes first', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   const release = gated(seen)
@@ -933,7 +935,7 @@ test('a held call is written with its result when that comes first', async ($, o
   )
 })
 
-test('a call with no summary has no parentheses, any other tool shows its first string argument, and a summary is cut at 80', async ($, on) => {
+test('a call with no summary has no parentheses, any other tool shows its first string argument, and a summary is cut at 80', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
@@ -949,7 +951,7 @@ test('a call with no summary has no parentheses, any other tool shows its first 
   expect(log).toContain('\n⏺ Bash(' + 'x'.repeat(79) + '…)\n')
 })
 
-test('the internal SubagentHandback tool and any Subagent* tool are not logged', async ($, on) => {
+test('the internal SubagentHandback tool and any Subagent* tool are not logged', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = () => ({ result: {}, text: 'handed' })
@@ -962,7 +964,7 @@ test('the internal SubagentHandback tool and any Subagent* tool are not logged',
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
 })
 
-test('a tool call answers without waiting for its lines', async ($, on) => {
+test('a tool call answers without waiting for its lines', { options: { detail: 'full' } }, async ($, on) => {
   mock.clock(on)
   world(on, REX, undefined, { hang: true })
   await spawn($, 'one')
@@ -970,7 +972,7 @@ test('a tool call answers without waiting for its lines', async ($, on) => {
   expect(await call($, { tool: 'Bash', command: 'ls' })).toEqual({ result: {} })
 })
 
-test('escape sequences and control characters never reach the log', async ($, on) => {
+test('escape sequences and control characters never reach the log', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = () => ({ result: {}, text: 'a\x1b[31mred\x1b[0m\x1b[r b\x1b]0;title\x07 c\x1b]52;c;SGVsbG8=\x07d\tx\x00\x07\r\x9b' })
@@ -1025,7 +1027,7 @@ test('on the first spawn only, files that no pane owns are removed from the sess
   expect(sweeps[0]?.slice(3)).toEqual(['sh', DIR.slice(0, -1)])
 })
 
-test('a log line is cut on a whole character', async ($, on) => {
+test('a log line is cut on a whole character', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
@@ -1451,7 +1453,7 @@ test('the session end drops the waiting openings and leaves no files', async ($,
   expect(rexCalls(seen.runs) - calls).toBeLessThanOrEqual(4)
 })
 
-test('a reply comes before the call it leads to, and the result sits directly under its call', async ($, on) => {
+test('a reply comes before the call it leads to, and the result sits directly under its call', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = () => ({ result: {}, text: '       4 totals.js\n' })
@@ -1475,7 +1477,7 @@ test('a reply comes before the call it leads to, and the result sits directly un
   expect(seen.logs.get(LOG)).toBe("one\nhaiku-5-5\n\n⏺ I'm running the line count now.\n\n⏺ Bash(wc -l totals.js)\n  ⎿  4 totals.js\n")
 })
 
-test('a reply already in the transcript at the call is logged once, before the call', async ($, on) => {
+test('a reply already in the transcript at the call is logged once, before the call', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
@@ -1490,7 +1492,7 @@ test('a reply already in the transcript at the call is logged once, before the c
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Looking.\n\n⏺ Bash(ls)\n')
 })
 
-test('a call line waits for its step no longer than 1500 ms', async ($, on) => {
+test('a call line waits for its step no longer than 1500 ms', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   await spawn($, 'one')
@@ -1507,7 +1509,7 @@ test('a call line waits for its step no longer than 1500 ms', async ($, on) => {
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Bash(ls)\n')
 })
 
-test('the indent a result shares is dropped, and indents within it are kept', async ($, on) => {
+test('the indent a result shares is dropped, and indents within it are kept', { options: { detail: 'full' } }, async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(on, REX)
   seen.answer = () => ({ result: {}, text: '    a\n      b\n    c' })
@@ -1621,4 +1623,167 @@ test('a pane label is cut on whole characters', async ($, on) => {
   await spawn($, '😀'.repeat(60))
 
   expect(seen.runs.find(argv => argv[1] === 'split')).toContain('agent:' + '😀'.repeat(40))
+})
+
+const spawnWith = async ($: any, input: Record<string, unknown>) => {
+  const started = await $.agent.spawn({ prompt: '', description: 'one', ...input } as never)
+  await settle()
+
+  return started
+}
+// the lines of the log from the first group marker on, markers shown as G<id>:
+const groupLines = (log: string | undefined) =>
+  (log ?? '').split('\n').filter(row => row.startsWith('\x01')).map(row => row.replace('\x01', 'G'))
+
+test('summary detail: the calls between sentences are one line that grows, its parts in order of first use', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  for (const input of [
+    { tool: 'Bash', command: 'ls' }, { tool: 'Bash', command: 'pwd' }, { tool: 'Read', file_path: 'a' }, { tool: 'Grep', pattern: 'x' },
+    { tool: 'Glob', pattern: '*.ts' }, { tool: 'Edit', file_path: 'a' }, { tool: 'NotebookEdit', notebook_path: 'n' }, { tool: 'Write', file_path: 'b' },
+    { tool: 'WebFetch', url: 'u' }, { tool: 'WebSearch', query: 'q' }, { tool: 'TodoWrite' }, { tool: 'TodoWrite' }, { tool: 'Subagent:x' }, { tool: 'SubagentHandback' },
+  ]) {
+    await call($, input)
+    await clock.advance(0)
+    await settle()
+  }
+
+  const log = seen.logs.get(LOG) as string
+  expect(groupLines(log)).toEqual([
+    'Gg1   Ran 1 shell command',
+    'Gg1   Ran 2 shell commands',
+    'Gg1   Ran 2 shell commands, read 1 file',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 1 pattern',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 2 patterns',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 2 patterns, edited 1 file',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 2 patterns, edited 2 files',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 2 patterns, edited 2 files, wrote 1 file',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 2 patterns, edited 2 files, wrote 1 file, fetched 1 page',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 2 patterns, edited 2 files, wrote 1 file, fetched 1 page, ran 1 web search',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 2 patterns, edited 2 files, wrote 1 file, fetched 1 page, ran 1 web search, used TodoWrite',
+    'Gg1   Ran 2 shell commands, read 1 file, searched for 2 patterns, edited 2 files, wrote 1 file, fetched 1 page, ran 1 web search, used TodoWrite 2 times',
+  ])
+  // the first write of a group has a blank line before it; no call line or result is written
+  expect(log.startsWith('one\nhaiku-5-5\n\n\x01g1   Ran 1 shell command\n\x01g1   Ran 2')).toBe(true)
+  expect(log).not.toContain('⏺')
+  expect(log).not.toContain('⎿')
+})
+
+test('summary detail: a failed call adds a count to its group, whether it was denied, errored or threw', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = (e: any) => {
+    if (e.command === 'bad') return { result: {}, isError: true, text: 'no' }
+    if (e.command === 'denied') return { deny: 'not allowed' }
+    if (e.command === 'boom') throw new Error('boom')
+
+    return { result: {}, text: 'fine' }
+  }
+  await spawn($, 'one')
+
+  await call($, { tool: 'Bash', command: 'ok' })
+  await clock.advance(0)
+  await settle()
+  for (const command of ['bad', 'denied', 'boom']) {
+    await call($, { tool: 'Bash', command }).catch(() => undefined)
+    await clock.advance(0)
+    await settle()
+  }
+
+  const rows = groupLines(seen.logs.get(LOG))
+  expect(rows.at(-1)).toBe('Gg1   Ran 4 shell commands · 3 failed')
+  expect(rows).toContain('Gg1   Ran 2 shell commands · 1 failed')
+})
+
+test('summary detail: after a sentence the next calls are a new group, with a blank line between', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  await call($, { tool: 'Read', file_path: 'a' })
+  await clock.advance(0)
+  await settle()
+  seen.messages.push(said('m1', 'Now the tests.'))
+  await step($, 'a1')
+  await clock.advance(0)
+  await call($, { tool: 'Bash', command: 'ls' })
+  await clock.advance(0)
+  await settle()
+  await call($, { tool: 'Read', file_path: 'b' })
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe(
+    'one\nhaiku-5-5\n\n\x01g1   Read 1 file\n\n⏺ Now the tests.\n\n\x01g2   Ran 1 shell command\n\x01g2   Ran 1 shell command, read 1 file\n',
+  )
+})
+
+test('detail: full writes each call with its result, no group lines', { options: { detail: 'full' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = () => ({ result: {}, text: '16 coupon.js' })
+  await spawn($, 'one')
+  await call($, { tool: 'Bash', command: 'wc -l coupon.js' })
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Bash(wc -l coupon.js)\n  ⎿  16 coupon.js\n')
+})
+
+test('the task is shown after the model, behind a bar, capped at 8 lines of 240 characters, with its paths shortened', async ($, on) => {
+  const seen = world(on, REX)
+  await spawnWith($, { prompt: '\n  Fix /work/proj/src/a.ts and \x1b[31m/home/u/b\x07.\n\n' + Array.from({ length: 9 }, (_, i) => 'line ' + (i + 3)).join('\n') + '\n\n' })
+
+  expect(seen.logs.get(LOG)).toBe(
+    'one\nhaiku-5-5\n┃   Fix src/a.ts and ~/b.\n┃ \n┃ line 3\n┃ line 4\n┃ line 5\n┃ line 6\n┃ line 7\n┃ line 8\n┃ … +3 lines\n',
+  )
+  await spawnWith($, { prompt: 'y'.repeat(300) })
+  const second = seen.logs.get(DIR + 'a2.log') as string
+  expect(second.split('\n')[2]).toBe('┃ ' + 'y'.repeat(239) + '…')
+  // exactly 8 lines are not cut
+  await spawnWith($, { prompt: 'a\nb\nc\nd\ne\nf\ng\nh' })
+  expect(seen.logs.get(DIR + 'a3.log')).toBe('one\nhaiku-5-5\n┃ a\n┃ b\n┃ c\n┃ d\n┃ e\n┃ f\n┃ g\n┃ h\n')
+})
+
+test('the output tokens of the steps are summed and sent as a status line when they change, and once more at the report', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  await clock.advance(1000)
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
+  seen.stepOutput = 5000
+  await step($, 'a1')
+  seen.stepOutput = 7345
+  await step($, 'a1')
+  await clock.advance(1000)
+  await clock.advance(1000)
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\x02tokens 12345\n')
+  seen.stepOutput = 100
+  await step($, 'a1')
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\x02tokens 12345\n\x02tokens 12445\n\n✓ completed\n\nx\n')
+  // a finished agent sends no more
+  seen.stepOutput = 30000
+  await step($, 'a1')
+  await clock.advance(1000)
+  expect(seen.logs.get(LOG)).not.toContain('42445')
+})
+
+test('the input line is addressed to the agent name, else its type, else nobody; one word of at most 30 characters', async ($, on) => {
+  const seen = world(on, REX)
+  const addressed = (id: string) => seen.runs.filter(argv => argv[0] === 'rex' && argv[1] === 'split').at(Number(id.slice(1)) - 1)?.at(-1)
+
+  await spawnWith($, { name: 'reviewer', subagentType: 'Explore' })
+  await spawnWith($, { subagentType: 'general-purpose' })
+  await spawnWith($, {})
+  await spawnWith($, { name: '  two words\x07 here', subagentType: 'Explore' })
+  await spawnWith($, { name: 'n'.repeat(40) })
+
+  expect(['a1', 'a2', 'a3', 'a4', 'a5'].map(addressed)).toEqual(['reviewer', 'general-purpose', '', 'two', 'n'.repeat(30)])
 })

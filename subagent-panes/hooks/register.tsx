@@ -11,7 +11,7 @@ const LIMIT = { timeoutMs: 3000 }
 // (bin/pane.pl: the log, an input line that appends to the inbox) when perl and the script
 // are there, else a plain tail of the log, which cannot be typed into.
 const PANE_COMMAND =
-  'if command -v perl >/dev/null 2>&1 && [ -f "$1" ]; then exec perl "$1" "$2" "$3"; else exec tail -n +1 -F "$2"; fi'
+  'if command -v perl >/dev/null 2>&1 && [ -f "$1" ]; then exec perl "$1" "$2" "$3" "$4"; else exec tail -n +1 -F "$2"; fi'
 // Opening one pane (not counting its wait in the queue) is given up after this.
 const OPEN_LIMIT_MS = 5000
 const SEND_LIMIT_MS = 3000
@@ -53,11 +53,26 @@ type Pane = {
   tail: string
   // Calls started and not yet answered.
   running: number
+  // The group line the calls since the last sentence are summed up in (summary detail).
+  group?: Group
+  groups: number
+  // The last token figure sent to the viewer, and the output tokens of the steps so far.
+  tokens: number
+  out: number
+  // The word the input line is addressed to: the agent's name, else its type, else none.
+  name: string
 }
+
+// The tool calls between two sentences, shown as one growing line: parts in order of first use.
+type Group = { id: string; parts: Map<string, { name: string; n: number }>; failed: number }
 
 const short = (model?: string) => (model ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
 
 const MAX_SUMMARY = 80
+const MAX_PROMPT_LINES = 8
+// Markers the viewer reads: a group line (id after it) replaces its last version; a status line is never scrolled.
+const GROUP = '\x01'
+const STATUS = '\x02'
 const MAX_RESULT_LINES = 3
 // What a call carries beside the tool's own arguments.
 const ENVELOPE = new Set(['tool', 'tool_use_id', 'agentId', 'parentAgentId', 'consent'])
@@ -109,6 +124,27 @@ const resultLines = (tool: string, result: Record<string, any> | undefined, e: R
   return [...flush, ...(rows.length > MAX_RESULT_LINES ? ['… +' + (rows.length - MAX_RESULT_LINES) + ' lines'] : [])]
 }
 
+const plural = (n: number, one: string, many = one + 's') => n + ' ' + (n === 1 ? one : many)
+
+// How a tool's calls add up in a group line, and what makes two tools one part.
+const partKey = (tool: string) =>
+  tool === 'Grep' || tool === 'Glob' ? 'search' : tool === 'Edit' || tool === 'NotebookEdit' ? 'edit' : tool
+const partText = (key: string, name: string, n: number) =>
+  key === 'Bash' ? 'ran ' + plural(n, 'shell command')
+  : key === 'Read' ? 'read ' + plural(n, 'file')
+  : key === 'search' ? 'searched for ' + plural(n, 'pattern')
+  : key === 'edit' ? 'edited ' + plural(n, 'file')
+  : key === 'Write' ? 'wrote ' + plural(n, 'file')
+  : key === 'WebFetch' ? 'fetched ' + plural(n, 'page')
+  : key === 'WebSearch' ? 'ran ' + plural(n, 'web search', 'web searches')
+  : 'used ' + name + (n === 1 ? '' : ' ' + n + ' times')
+
+const groupText = (g: Group) => {
+  const text = [...g.parts].map(([key, part]) => partText(key, part.name, part.n)).join(', ')
+
+  return '  ' + text.charAt(0).toUpperCase() + text.slice(1) + (g.failed ? ' · ' + g.failed + ' failed' : '')
+}
+
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 // A path under the session's directory is written relative to it, one under HOME as ~/... (the directory itself too).
@@ -144,6 +180,21 @@ export const strip = (text: string) =>
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]?/g, '')
     .replace(/\x1b[ -/]*[0-~]?/g, '')
     .replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '')
+
+// The task a subagent was given, at the top of its log: a few lines, each behind a bar.
+const promptBlock = (prompt: string, dirs: { root: string; home: string }) => {
+  const rows = shorten(strip(String(prompt ?? '')), dirs).split('\n').map(row => row.trimEnd())
+  while (rows.length && rows[rows.length - 1] === '') rows.pop()
+  while (rows.length && rows[0] === '') rows.shift()
+  if (rows.length === 0) return ''
+  const shown = rows.slice(0, MAX_PROMPT_LINES).map(row => '┃ ' + cap(row))
+  if (rows.length > MAX_PROMPT_LINES) shown.push('┃ … +' + (rows.length - MAX_PROMPT_LINES) + ' lines')
+
+  return shown.join('\n') + '\n'
+}
+
+// One word to address the subagent by: stripped, cut at the first space, 30 characters.
+const addressee = (text?: string) => head(oneLine(String(text ?? '')).split(' ')[0] ?? '', 30)
 
 // A description on one line.
 const oneLine = (text: string) => strip(text).replace(/\s+/g, ' ').trim()
@@ -198,12 +249,53 @@ const sysOf = ($: EngineInterface): Sys => ({
   run: (argv, stdin) => $.process.run(argv, stdin === undefined ? LIMIT : { stdin, ...LIMIT }),
 })
 
+const write = async ($: EngineInterface, pane: Pane, raw: string) => {
+  await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], raw).catch(() => undefined)
+}
+
 const append = async ($: EngineInterface, agentId: string, text: string, tail = '') => {
   const pane = held.get(agentId)
   if (!pane) return
   pane.tail = tail
   const capped = strip(text).split('\n').map(cap).join('\n')
-  await sysOf($).run(['/bin/sh', '-c', 'cat >> "$1"', 'sh', pane.log], capped + '\n').catch(() => undefined)
+  await write($, pane, capped + '\n')
+}
+
+// A line the viewer reads as a marker: only the mod writes the marker byte (append strips it from
+// everything else), and what follows it is built from the mod's own words, stripped.
+const mark = async ($: EngineInterface, pane: Pane, marker: string, text: string, blank = false) => {
+  if (held.get(pane.id) !== pane) return
+  pane.tail = ''
+  await write($, pane, (blank ? '\n' : '') + marker + strip(text).split('\n').map(cap).join(' ') + '\n')
+}
+
+// Counts a call in the agent's current group (a new one after a sentence) and writes the line.
+const count = async ($: EngineInterface, pane: Pane, tool: string) => {
+  const key = partKey(tool)
+  const fresh = !pane.group
+  const group = (pane.group ??= { id: 'g' + ++pane.groups, parts: new Map(), failed: 0 })
+  const part = group.parts.get(key)
+  if (part) part.n++
+  else group.parts.set(key, { name: head(oneLine(tool), 40), n: 1 })
+  await mark($, pane, GROUP + group.id + ' ', groupText(group), fresh)
+
+  return group
+}
+
+const fail = async ($: EngineInterface, pane: Pane, group: Group) => {
+  group.failed++
+  await mark($, pane, GROUP + group.id + ' ', groupText(group))
+}
+
+// The tokens the agent generated (its steps' output, summed), sent to the viewer when they have changed.
+const tokens = async ($: EngineInterface, panes: Pane[], finished = false) => {
+  for (const pane of panes) {
+    if (!(finished || pane.status === undefined) || held.get(pane.id) !== pane) continue
+    const n = pane.out
+    if (!(n > 0) || n === pane.tokens) continue
+    pane.tokens = n
+    await mark($, pane, STATUS, 'tokens ' + n)
+  }
 }
 
 // What the agent has said since the last read: each new assistant text, as plain lines.
@@ -220,6 +312,8 @@ const pull = async ($: EngineInterface, agentId: string) => {
     const text = clip(message.text ?? '')
     if (!text) continue
     pane.lastText = message.text.trim()
+    // A sentence ends the group of calls before it.
+    pane.group = undefined
     // A block: a blank line, then ⏺ and the text, its further lines indented under it.
     said.push('\n⏺ ' + text.split('\n').map(row => (row ? '  ' + row : row)).join('\n').slice(2))
   }
@@ -254,6 +348,7 @@ const poll = async ($: EngineInterface) => {
   if (busy) return
   busy = true
   try {
+    await tokens($, [...held.values()]).catch(() => undefined)
     for (const [agentId, pane] of [...held]) {
       if (!pane.pane) continue
       // No inbox before anything is typed is the normal case: look first, so no read fails.
@@ -282,7 +377,7 @@ const poll = async ($: EngineInterface) => {
 
 // Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
 // for it. Nothing here calls the terminal.
-const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; spawnedAt: number }): Promise<{ agent: Pane; title: string } | undefined> => {
+const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number }): Promise<{ agent: Pane; title: string } | undefined> => {
   const sys = sysOf($)
   // A spawn after a session end is a new session in this module.
   ending = false
@@ -317,10 +412,11 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   }
   await ready
   const title = oneLine(input.title) || 'subagent'
-  await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n')
+  const root = await $.session.cwd().catch(() => '')
+  await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
-    root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '', running: 0,
+    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name,
   }
   held.set(input.agentId, agent)
   try {
@@ -432,7 +528,7 @@ const openOnce = async (
   const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
   const script = env.CLAUDE_PLUGIN_ROOT ? env.CLAUDE_PLUGIN_ROOT + '/bin/pane.pl' : ''
   if (!live()) return {}
-  const pane = await agent.terminal.split(plan.place, 'agent:' + head(title, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox])
+  const pane = await agent.terminal.split(plan.place, 'agent:' + head(title, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox, agent.name])
   if (!pane) {
     // No answer from an agent pane: it may be gone; plan once more without it. The session's own pane is never an anchor to retry.
     const agentAnchor = mine.some(p => p.pane === plan.place.anchor)
@@ -473,13 +569,14 @@ const closeAgent = async ($: EngineInterface, agentId: string) => {
 
 export const register: Register = (on, options) => {
   const off = options.panes === 'off'
+  const full = options.detail === 'full'
 
   on('agent.spawn', async ($, e, next) => {
     const started = await next(e)
     if (!off && 'agentId' in started && started.agentId) {
       // The moment of the spawn is taken now, before any wait: a report that comes while this
       // agent's log is being set up must not make that agent's pane a slot for it.
-      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, spawnedAt: ++clockSeq }
+      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, prompt: e.prompt, name: addressee(e.name) || addressee(e.subagentType), spawnedAt: ++clockSeq }
       // The place in the queue is taken now, in spawn order; the work behind it is detached.
       let tracked: (found: { agent: Pane; title: string } | undefined) => void = () => {}
       const found = new Promise<{ agent: Pane; title: string } | undefined>(resolve => {
@@ -508,6 +605,30 @@ export const register: Register = (on, options) => {
     // The call's own line is written as it starts; the mod's internal tools are not shown.
     const id = String(e.tool_use_id ?? '') || tool + Math.random()
     const shown = !off && agentId && pane && !tool.startsWith('Subagent')
+    if (shown && !full) {
+      // Summary detail: the call is counted in its group as it starts, and a failure adds to it.
+      let group: Group | undefined
+      later(agentId, async () => {
+        // What the agent said before the call comes first (the step's reply may not be read yet).
+        await pull($, agentId)
+        const step = held.get(agentId)?.step
+        if (step) {
+          await within($, STEP_WAIT_MS, step.done)
+          await pull($, agentId)
+        }
+        if (held.get(agentId) === pane) group = await count($, pane, tool)
+      })
+      const failed = () => later(agentId, async () => (group ? fail($, pane, group) : undefined))
+      try {
+        const result = (await next(e)) as Record<string, any> | undefined
+        if (typeof result?.deny === 'string' || result?.isError) failed()
+
+        return result as never
+      } catch (error) {
+        failed()
+        throw error
+      }
+    }
     const line = shown ? callLine(e as unknown as Record<string, unknown>, pane) : ''
     let written = false
     let timer: { cancel: () => void } | undefined
@@ -576,6 +697,7 @@ export const register: Register = (on, options) => {
       if (!pane) return
       // The last thing it said, so the report below is not shown a second time.
       await pull($, agentId).catch(() => undefined)
+      await tokens($, [pane], true).catch(() => undefined)
       const same = pane.lastText !== '' && pane.lastText === String(e.text ?? '').trim()
       await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same ? '' : '\n\n' + clip(String(e.text ?? ''))))
       // Left open long enough to read, then closed (a pane not yet open starts the 20 s when it opens).
@@ -594,7 +716,11 @@ export const register: Register = (on, options) => {
     let end = () => {}
     if (!off && pane) pane.step = { done: new Promise<void>(resolve => { end = resolve }), end }
     try {
-      const result = yield* next(e)
+      // Every chunk passes through unchanged; the result is read for its usage and returned as it is.
+      const stream = next(e)
+      for await (const chunk of stream) yield chunk
+      const result = await stream.result
+      if (pane) pane.out += Number(result?.usage?.output_tokens) || 0
       if (!off && agentId && held.has(agentId)) later(agentId, () => pull($, agentId))
 
       return result
