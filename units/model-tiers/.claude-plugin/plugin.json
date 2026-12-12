@@ -1,0 +1,29 @@
+{
+  "name": "model-tiers",
+  "version": "0.1.0",
+  "description": "Gives subagents that name no model a default tier, with per-type overrides",
+  "author": {
+    "name": "Neel Singh"
+  },
+  "license": "Apache-2.0",
+  "userConfig": {
+    "default": {
+      "type": "string",
+      "title": "Default tier",
+      "description": "The model a subagent gets when its spawn names none (inherit leaves the parent's model)",
+      "options": [
+        "haiku",
+        "sonnet",
+        "opus",
+        "inherit"
+      ],
+      "default": "sonnet"
+    },
+    "byType": {
+      "type": "string",
+      "title": "Tier by agent type",
+      "description": "A JSON object of agent type to tier, for example {\"Explore\":\"haiku\"}",
+      "default": "{}"
+    }
+  }
+}

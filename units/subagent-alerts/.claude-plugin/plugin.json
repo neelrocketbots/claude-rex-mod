@@ -1,0 +1,40 @@
+{
+  "name": "subagent-alerts",
+  "version": "0.1.0",
+  "description": "Tells you when a subagent finishes or fails: a toast, an optional desktop notification and an optional sound",
+  "author": {
+    "name": "Neel Singh"
+  },
+  "license": "Apache-2.0",
+  "userConfig": {
+    "toast": {
+      "type": "boolean",
+      "title": "Toast",
+      "description": "Show a toast when a subagent reports",
+      "default": true
+    },
+    "notify": {
+      "type": "string",
+      "title": "Notifications",
+      "description": "Which reports raise a notification: only failed ones, all of them, or none",
+      "options": [
+        "failed",
+        "all",
+        "off"
+      ],
+      "default": "failed"
+    },
+    "sound": {
+      "type": "string",
+      "title": "Sound",
+      "description": "A system sound played when a subagent reports",
+      "options": [
+        "off",
+        "Glass",
+        "Ping",
+        "Basso"
+      ],
+      "default": "off"
+    }
+  }
+}
