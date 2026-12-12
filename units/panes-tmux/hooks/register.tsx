@@ -3,6 +3,9 @@ import type { Register } from 'claude-code'
 // The rule of subagent-panes' layout, from sizes in cells: a cell is about twice as tall
 // as wide, so a pane is wide when width >= height * 2. A pane narrower than 45 columns
 // wraps every command, and one shorter than 10 rows shows nothing.
+// A host call a spawn waits on never holds it longer than this.
+const LIMIT = { timeoutMs: 3000 }
+
 const MIN = { cols: 45, rows: 10 }
 
 type Pane = { id: string; width: number; height: number }
@@ -33,7 +36,7 @@ export const register: Register = on => {
       if (e.do === 'place') {
         const session = await $.env.get('TMUX_PANE')
         if (!session) return { value: {} }
-        const listed = await $.process.run(['tmux', 'list-panes', '-t', session, '-F', '#{pane_id} #{pane_width} #{pane_height}'])
+        const listed = await $.process.run(['tmux', 'list-panes', '-t', session, '-F', '#{pane_id} #{pane_width} #{pane_height}'], LIMIT)
         if (listed.exitCode !== 0) return { value: {} }
         const panes = parse(listed.stdout)
         // The first goes beside the session's pane, later ones beside the largest still open.
@@ -48,12 +51,12 @@ export const register: Register = on => {
       if (e.do === 'split') {
         const made = await $.process.run([
           'tmux', 'split-window', '-d', e.place.split === 'right' ? '-h' : '-v', '-t', e.place.anchor, '-P', '-F', '#{pane_id}', ...e.argv,
-        ])
+        ], LIMIT)
         const pane = made.stdout.trim()
 
         return { value: made.exitCode === 0 && pane ? { pane } : {} }
       }
-      await $.process.run(['tmux', 'kill-pane', '-t', e.pane])
+      await $.process.run(['tmux', 'kill-pane', '-t', e.pane], LIMIT)
 
       return { value: {} }
     } catch {

@@ -3,6 +3,9 @@ import type { Register } from 'claude-code'
 // A word for `sh`: single-quoted, so nothing in it is read by the shell.
 const shWord = (word: string) => "'" + word.replace(/'/g, "'\\''") + "'"
 
+// A host call a spawn waits on never holds it longer than this.
+const LIMIT = { timeoutMs: 3000 }
+
 // A string for AppleScript: only the backslash and the double quote are special.
 const asString = (text: string) => '"' + text.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'
 
@@ -43,23 +46,28 @@ export const register: Register = on => {
         return { value: { place: { anchor: last ?? guid(session), split: last ? 'right' : 'below' } } }
       }
       if (e.do === 'split') {
-        const script = inSession(
-          e.place.anchor,
-          [
-            '          tell target',
-            '            set made to (split ' + (e.place.split === 'right' ? 'vertically' : 'horizontally') +
-              ' with default profile command ' + asString(command(e.argv)) + ')',
-            '          end tell',
-            '          set name of made to ' + asString(e.label),
-            '          return unique id of made',
-          ].join('\n'),
-        )
-        const made = await $.process.run(['/usr/bin/osascript', '-e', script])
-        const pane = made.stdout.trim()
+        const splitAt = async (anchor: string) => {
+          const script = inSession(
+            anchor,
+            [
+              '          tell target',
+              '            set made to (split ' + (e.place.split === 'right' ? 'vertically' : 'horizontally') +
+                ' with default profile command ' + asString(command(e.argv)) + ')',
+              '          end tell',
+              '          set name of made to ' + asString(e.label),
+              '          return unique id of made',
+            ].join('\n'),
+          )
+          const made = await $.process.run(['/usr/bin/osascript', '-e', script], LIMIT)
 
-        return { value: made.exitCode === 0 && pane ? { pane } : {} }
+          return made.exitCode === 0 ? made.stdout.trim() : ''
+        }
+        // An anchor session the person closed answers nothing: once more on the session's own pane.
+        const pane = (await splitAt(e.place.anchor)) || (e.place.anchor === guid(session) ? '' : await splitAt(guid(session)))
+
+        return { value: pane ? { pane } : {} }
       }
-      await $.process.run(['/usr/bin/osascript', '-e', inSession(e.pane, '          close target\n          return')])
+      await $.process.run(['/usr/bin/osascript', '-e', inSession(e.pane, '          close target\n          return')], LIMIT)
 
       return { value: {} }
     } catch {

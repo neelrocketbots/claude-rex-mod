@@ -15,18 +15,20 @@ const base = {
 }
 const host = async ($: any, action: unknown) => JSON.parse((await $.command.run({ command: 'host', args: JSON.stringify(action) })).text)
 
-const fake = (on: any, env: Record<string, string>, mode: { fail?: boolean; throws?: boolean; print?: string } = {}) => {
+const fake = (on: any, env: Record<string, string>, mode: { fail?: boolean; throws?: boolean; print?: string; prints?: string[] } = {}) => {
   const runs: string[][] = []
+  const limits: unknown[] = []
   on('env.get', (_: unknown, e: any) => ({ value: env[e.name] }))
   on('process.run', (_: unknown, e: any) => {
     runs.push([...e.argv])
+    limits.push(e.init?.timeoutMs)
     if (mode.throws) throw new Error('osascript gone')
     if (mode.fail) return { value: { exitCode: 1, stdout: '', stderr: 'not allowed' } }
 
-    return { value: { exitCode: 0, stdout: mode.print ?? '', stderr: '' } }
+    return { value: { exitCode: 0, stdout: mode.prints ? (mode.prints.shift() ?? '') : (mode.print ?? ''), stderr: '' } }
   })
 
-  return runs
+  return Object.assign(runs, { limits })
 }
 const IN = { TERM_PROGRAM: 'iTerm.app', ITERM_SESSION_ID: 'w0t0p0:GUID-1' }
 const argv = ['tail', '-n', '+1', '-F', '/h/a1.log']
@@ -104,4 +106,30 @@ test('host failure: a throwing osascript is swallowed', { plugins: [base] }, asy
   fake(on, IN, { throws: true })
   expect(await host($, split({ anchor: 'GUID-1', split: 'right' }))).toEqual({})
   expect(await host($, { do: 'close', pane: 'GUID-2' })).toEqual({})
+})
+
+test('a split whose anchor session is gone is tried once more on the own pane of the session', { plugins: [base] }, async ($, on) => {
+  const runs = fake(on, IN, { prints: ['', 'GUID-3\n'] })
+
+  expect(await host($, split({ anchor: 'GUID-9', split: 'right' }))).toEqual({ pane: 'GUID-3' })
+  expect(runs).toHaveLength(2)
+  expect(runs[0][2]).toContain('unique id of target is "GUID-9"')
+  expect(runs[1][2]).toContain('unique id of target is "GUID-1"')
+  expect(runs[1][2]).toContain('split vertically')
+})
+
+test('a split that answers nothing on the own pane of the session is not tried again', { plugins: [base] }, async ($, on) => {
+  const runs = fake(on, IN, { print: '' })
+
+  expect(await host($, split({ anchor: 'GUID-1', split: 'right' }))).toEqual({})
+  expect(runs).toHaveLength(1)
+})
+
+test('every osascript call has a time limit', { plugins: [base] }, async ($, on) => {
+  const runs = fake(on, IN, { print: 'GUID-2' })
+
+  await host($, split({ anchor: 'GUID-1', split: 'right' }))
+  await host($, { do: 'close', pane: 'GUID-2' })
+
+  expect(runs.limits).toEqual([3000, 3000])
 })

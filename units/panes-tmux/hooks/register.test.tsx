@@ -18,16 +18,18 @@ const host = async ($: any, action: unknown) => JSON.parse((await $.command.run(
 type Setup = { env?: Record<string, string>; panes?: string; fail?: boolean; print?: string; throws?: boolean }
 const fake = (on: any, s: Setup = {}) => {
   const runs: string[][] = []
+  const limits: unknown[] = []
   on('env.get', (_: unknown, e: any) => ({ value: s.env?.[e.name] }))
   on('process.run', (_: unknown, e: any) => {
     runs.push([...e.argv])
+    limits.push(e.init?.timeoutMs)
     if (s.throws) throw new Error('tmux gone')
     if (s.fail) return { value: { exitCode: 1, stdout: '', stderr: 'no server' } }
 
     return { value: { exitCode: 0, stdout: e.argv[1] === 'list-panes' ? (s.panes ?? '') : (s.print ?? ''), stderr: '' } }
   })
 
-  return runs
+  return Object.assign(runs, { limits })
 }
 const IN = { TMUX: '/tmp/tmux-1/default,1,0', TMUX_PANE: '%1' }
 const place = { do: 'place', open: [] as string[] }
@@ -107,4 +109,14 @@ test('host failure: a throwing tmux is swallowed', { plugins: [base] }, async ($
   fake(on, { env: IN, throws: true })
   expect(await host($, place)).toEqual({})
   expect(await host($, { do: 'close', pane: '%4' })).toEqual({})
+})
+
+test('every tmux call has a time limit', { plugins: [base] }, async ($, on) => {
+  const runs = fake(on, { env: IN, panes: '%1 200 50\n', print: '%2\n' })
+
+  await host($, place)
+  await host($, { do: 'split', place: { anchor: '%1', split: 'right' }, label: 'l', argv: ['tail'] })
+  await host($, { do: 'close', pane: '%2' })
+
+  expect(runs.limits).toEqual([3000, 3000, 3000])
 })
