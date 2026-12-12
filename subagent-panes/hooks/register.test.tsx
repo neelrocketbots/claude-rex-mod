@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-type Mode = { moveFails?: boolean; hangOn?: string; noRoot?: boolean; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
+type Mode = { moveFails?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
 // an iTerm2 that answer what the mod runs, the log files, the inboxes people typed into, and
@@ -51,7 +51,7 @@ const world = (
     node.block_id === block ? node.rect : node.split ? find(node.split.before, block) ?? find(node.split.after, block) : undefined
   on('env.get', (_: unknown, e: any) => ({ value: e.name in env ? env[e.name] : undefined }))
   on('session.id', () => ({ value: 's1' }))
-  on('session.cwd', () => ({ value: '/work/proj' }))
+  on('session.cwd', () => ({ value: mode.cwd ?? '/work/proj' }))
   on('process.hookEnv', () => ({ value: mode.noRoot ? {} : { CLAUDE_PLUGIN_ROOT: ROOT } }))
   on('session.messages', (_: unknown, e: any) => {
     seen.asked.push({ agentId: e.agentId, after: e.after, last: e.last })
@@ -750,7 +750,27 @@ test('paths under the session directory are shown relative and ones under HOME a
   await clock.advance(0)
 
   expect(seen.logs.get(LOG)).toContain('⏺ Read(src/a.ts)\n')
-  expect(seen.logs.get(LOG)).toContain('⏺ Bash(ls ~/.config . && cat /work/projx/b)\n')
+  expect(seen.logs.get(LOG)).toContain('⏺ Bash(ls ~/.config /work/proj && cat /work/projx/b)\n')
+})
+
+test('a cd into the session directory is dropped from a command, and the directory keeps its ~/ form', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, undefined, { cwd: '/home/u/Dev/proj' })
+  await spawn($, 'one')
+
+  await call($, { tool: 'Bash', command: "cd '/home/u/Dev/proj' && node --test 2>&1 | tail -12" })
+  await call($, { tool: 'Bash', command: 'cd /home/u/Dev/proj; ls' })
+  await call($, { tool: 'Bash', command: "cat '/home/u/Dev/proj'/.sdd/x/brief.md; cd '/home/u/Dev/proj'; git status" })
+  await call($, { tool: 'Bash', command: "cat '/home/u/Dev/proj/a b.txt' && cd /home/u/Dev/proj" })
+  await call($, { tool: 'Bash', command: 'ls /home/u/Dev/proj /home/u/Dev/projx' })
+  await clock.advance(0)
+
+  const log = seen.logs.get(LOG) as string
+  expect(log).toContain('⏺ Bash(node --test 2>&1 | tail -12)\n')
+  expect(log).toContain('⏺ Bash(ls)\n')
+  expect(log).toContain('⏺ Bash(cat .sdd/x/brief.md; git status)\n')
+  expect(log).toContain("⏺ Bash(cat 'a b.txt')\n")
+  expect(log).toContain('⏺ Bash(ls ~/Dev/proj ~/Dev/projx)\n')
 })
 
 test('a log line is cut at 240 characters', async ($, on) => {
@@ -796,6 +816,44 @@ test('a failed or denied call shows its first error line, and an empty result no
   expect(log).toContain('⏺ Bash(cat x)\n  ⎿  Error: no such file\n')
   expect(log).toContain('⏺ Edit(a.ts)\n  ⎿  Error: not allowed\n')
   expect(log.endsWith('⏺ Glob(*.ts)\n')).toBe(true)
+})
+
+test('a failed call drops the wrapper tags, and shows up to two more lines then how many are left', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = (e: any) =>
+    e.tool === 'Bash'
+      ? { result: {}, isError: true, text: '<tool_use_error>Exit code 1\nfirst\nsecond\nthird\nfourth</tool_use_error>' }
+      : { result: {}, isError: true, text: '<tool_use_error>Exit code 2\nonly</tool_use_error>' }
+  await spawn($, 'one')
+
+  await call($, { tool: 'Bash', command: 'make' })
+  await call($, { tool: 'Bash', command: 'make again', other: 1, agentId: 'a1' })
+  await clock.advance(0)
+
+  const log = seen.logs.get(LOG) as string
+  expect(log).toContain('⏺ Bash(make)\n  ⎿  Error: Exit code 1\n     first\n     second\n     … +2 lines\n')
+  expect(log).not.toContain('tool_use_error')
+})
+
+test('Write and Edit results say what was written, and a file-state note is cut from any other result', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.answer = (e: any) =>
+    e.tool === 'Grep'
+      ? { result: {}, text: 'found /work/proj/src/a.ts (file state is current in your context — no need to Read it back)' }
+      : { result: {}, text: 'File created successfully at: /work/proj/test/cli.test.js (file state is current in your context)' }
+  await spawn($, 'one')
+
+  await call($, { tool: 'Write', file_path: '/work/proj/test/cli.test.js', content: 'a\nb\nc\n' })
+  await call($, { tool: 'Edit', file_path: '/work/proj/src/a.ts', old_string: 'x', new_string: 'y' })
+  await call($, { tool: 'Grep', pattern: 'a' })
+  await clock.advance(0)
+
+  const log = seen.logs.get(LOG) as string
+  expect(log).toContain('⏺ Write(test/cli.test.js)\n  ⎿  Wrote 3 lines to test/cli.test.js\n')
+  expect(log).toContain('⏺ Edit(src/a.ts)\n  ⎿  Updated src/a.ts\n')
+  expect(log).toContain('⏺ Grep(a)\n  ⎿  found src/a.ts\n')
 })
 
 test('results of parallel calls are named when another line came since their call', async ($, on) => {

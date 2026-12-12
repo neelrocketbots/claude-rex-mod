@@ -75,13 +75,28 @@ const callLine = (e: Record<string, unknown>, pane: Pick<Pane, 'root' | 'home'>)
 }
 
 // What a call answered, as the lines under it: up to three, then how many more.
-const resultLines = (tool: string, result: Record<string, any> | undefined): string[] => {
+const resultLines = (tool: string, result: Record<string, any> | undefined, e: Record<string, any>, pane: Pick<Pane, 'root' | 'home'>): string[] => {
   if (!result) return []
-  const text = typeof result.deny === 'string' ? result.deny : String(result.text ?? '')
-  const rows = text.replace(/\r/g, '').split('\n').map(row => row.trimEnd())
+  const text = (typeof result.deny === 'string' ? result.deny : String(result.text ?? ''))
+    // The wrapper tags a failed call's text comes in, and the note a write adds.
+    .replace(/<\/?[a-z]+(?:[_-][a-z]+)+>/gi, '')
+    .replace(/\s*\(file state is current[^)]*\)\s*$/, '')
+  const rows = shorten(text, pane).replace(/\r/g, '').split('\n').map(row => row.trimEnd())
   while (rows.length && rows[rows.length - 1] === '') rows.pop()
   while (rows.length && rows[0] === '') rows.shift()
-  if (typeof result.deny === 'string' || result.isError) return ['Error: ' + (rows[0] ?? '')]
+  const failed = typeof result.deny === 'string' || result.isError
+  if (!failed && tool === 'Write') {
+    const content = String(e.content ?? '')
+    const count = content === '' ? 0 : content.replace(/\n$/, '').split('\n').length
+
+    return ['Wrote ' + count + ' lines to ' + shorten(String(e.file_path ?? ''), pane)]
+  }
+  if (!failed && tool === 'Edit') return ['Updated ' + shorten(String(e.file_path ?? ''), pane)]
+  if (failed) {
+    const rest = rows.slice(1)
+
+    return ['Error: ' + (rows[0] ?? ''), ...rest.slice(0, 2), ...(rest.length > 2 ? ['… +' + (rest.length - 2) + ' lines'] : [])]
+  }
   if (rows.length === 0) return []
   if (tool === 'Read') return ['Read ' + (result.result?.file?.numLines ?? rows.length) + ' lines']
   // wc and the like pad their numbers: drop the indent the shown lines share.
@@ -94,10 +109,18 @@ const resultLines = (tool: string, result: Record<string, any> | undefined): str
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-// A path under the session's directory is written relative to it, one under HOME as ~/...
+// A path under the session's directory is written relative to it, one under HOME as ~/... (the directory itself too).
 export const shorten = (text: string, dirs: { root: string; home: string }) => {
   let out = text
-  if (dirs.root.length > 1) out = out.split(dirs.root + '/').join('').replace(new RegExp(escape(dirs.root) + '(?![\\w./-])', 'g'), '.')
+  if (dirs.root.length > 1) {
+    const root = escape(dirs.root)
+    // A cd into the directory the agent is in already: dropped with its separator.
+    out = out
+      .replace(new RegExp("^\\s*cd\\s+(['\"]?)" + root + '\\1\\s*(?:&&|;)\\s*'), '')
+      .replace(new RegExp("\\s*(?:&&|;)\\s*cd\\s+(['\"]?)" + root + '\\1(?=\\s*(?:&&|;|$))', 'g'), '')
+      .replace(new RegExp("(['\"])" + root + '\\1/', 'g'), '')
+      .replace(new RegExp('(?<![\\w./~-])' + root + '/', 'g'), '')
+  }
   if (dirs.home.length > 1) out = out.split(dirs.home + '/').join('~/').replace(new RegExp(escape(dirs.home) + '(?![\\w./-])', 'g'), '~')
 
   return out
@@ -497,7 +520,7 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     if (shown) {
       later(agentId, async () => {
-        const rows = resultLines(tool, result as Record<string, any>)
+        const rows = resultLines(tool, result as Record<string, any>, e as unknown as Record<string, any>, pane)
         if (rows.length === 0) return
         // The log only grows: under its call while that is the last line, else named.
         if (held.get(agentId)?.tail === id) await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' : '     ') + row).join('\n'), id)
