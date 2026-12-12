@@ -1,0 +1,9 @@
+# design notes and plans stay local; only README images are tracked
+docs/*
+!docs/images/
+.worktrees/
+.superpowers/
+# laid in by Claude Code when it loads a unit
+units/*/.claude-plugin/types/
+.DS_Store
+*.log
