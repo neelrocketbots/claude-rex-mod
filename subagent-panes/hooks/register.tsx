@@ -51,6 +51,8 @@ type Pane = {
   timer?: { cancel: () => void }
   // What the last thing written was (a tool call's id, or nothing): a result goes under its own call only while that call's line is still the last.
   tail: string
+  // Calls started and not yet answered.
+  running: number
 }
 
 const short = (model?: string) => (model ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
@@ -75,13 +77,28 @@ const callLine = (e: Record<string, unknown>, pane: Pick<Pane, 'root' | 'home'>)
 }
 
 // What a call answered, as the lines under it: up to three, then how many more.
-const resultLines = (tool: string, result: Record<string, any> | undefined): string[] => {
+const resultLines = (tool: string, result: Record<string, any> | undefined, e: Record<string, any>, pane: Pick<Pane, 'root' | 'home'>): string[] => {
   if (!result) return []
-  const text = typeof result.deny === 'string' ? result.deny : String(result.text ?? '')
-  const rows = text.replace(/\r/g, '').split('\n').map(row => row.trimEnd())
+  const text = (typeof result.deny === 'string' ? result.deny : String(result.text ?? ''))
+    // The wrapper tags a failed call's text comes in, and the note a write adds.
+    .replace(/<\/?[a-z]+(?:[_-][a-z]+)+>/gi, '')
+    .replace(/\s*\(file state is current[^)]*\)\s*$/, '')
+  const rows = shorten(text, pane).replace(/\r/g, '').split('\n').map(row => row.trimEnd())
   while (rows.length && rows[rows.length - 1] === '') rows.pop()
   while (rows.length && rows[0] === '') rows.shift()
-  if (typeof result.deny === 'string' || result.isError) return ['Error: ' + (rows[0] ?? '')]
+  const failed = typeof result.deny === 'string' || result.isError
+  if (!failed && tool === 'Write') {
+    const content = String(e.content ?? '')
+    const count = content === '' ? 0 : content.replace(/\n$/, '').split('\n').length
+
+    return ['Wrote ' + count + ' lines to ' + shorten(String(e.file_path ?? ''), pane)]
+  }
+  if (!failed && tool === 'Edit') return ['Updated ' + shorten(String(e.file_path ?? ''), pane)]
+  if (failed) {
+    const rest = rows.slice(1)
+
+    return ['Error: ' + (rows[0] ?? ''), ...rest.slice(0, 2), ...(rest.length > 2 ? ['… +' + (rest.length - 2) + ' lines'] : [])]
+  }
   if (rows.length === 0) return []
   if (tool === 'Read') return ['Read ' + (result.result?.file?.numLines ?? rows.length) + ' lines']
   // wc and the like pad their numbers: drop the indent the shown lines share.
@@ -94,10 +111,18 @@ const resultLines = (tool: string, result: Record<string, any> | undefined): str
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-// A path under the session's directory is written relative to it, one under HOME as ~/...
+// A path under the session's directory is written relative to it, one under HOME as ~/... (the directory itself too).
 export const shorten = (text: string, dirs: { root: string; home: string }) => {
   let out = text
-  if (dirs.root.length > 1) out = out.split(dirs.root + '/').join('').replace(new RegExp(escape(dirs.root) + '(?![\\w./-])', 'g'), '.')
+  if (dirs.root.length > 1) {
+    const root = escape(dirs.root)
+    // A cd into the directory the agent is in already: dropped with its separator.
+    out = out
+      .replace(new RegExp("^\\s*cd\\s+(['\"]?)" + root + '\\1\\s*(?:&&|;)\\s*'), '')
+      .replace(new RegExp("\\s*(?:&&|;)\\s*cd\\s+(['\"]?)" + root + '\\1(?=\\s*(?:&&|;|$))', 'g'), '')
+      .replace(new RegExp("(['\"])" + root + '\\1/', 'g'), '')
+      .replace(new RegExp('(?<![\\w./~-])' + root + '/', 'g'), '')
+  }
   if (dirs.home.length > 1) out = out.split(dirs.home + '/').join('~/').replace(new RegExp(escape(dirs.home) + '(?![\\w./-])', 'g'), '~')
 
   return out
@@ -163,6 +188,8 @@ const enqueue = (key: string, fn: () => Promise<unknown>) => {
 const later = (key: string, fn: () => Promise<unknown>) => void enqueue(key, fn)
 // How long a call line waits for the reply of its own step to be read.
 const STEP_WAIT_MS = 1500
+// How long a call that started beside a running one is held, to be written with its result.
+const HOLD_MS = 2000
 let poller: { cancel: () => void } | undefined
 let clockSeq = 0
 let busy = false
@@ -293,7 +320,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n')
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
-    root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '',
+    root: await $.session.cwd().catch(() => ''), home, lastText: '', tail: '', running: 0,
   }
   held.set(input.agentId, agent)
   try {
@@ -481,31 +508,55 @@ export const register: Register = (on, options) => {
     // The call's own line is written as it starts; the mod's internal tools are not shown.
     const id = String(e.tool_use_id ?? '') || tool + Math.random()
     const shown = !off && agentId && pane && !tool.startsWith('Subagent')
-    if (shown) {
-      // What the agent said before the call comes first, as in Claude Code's own view. The step's
-      // reply may not be read yet: the line waits for it, but never longer than STEP_WAIT_MS.
-      later(agentId, async () => {
+    const line = shown ? callLine(e as unknown as Record<string, unknown>, pane) : ''
+    let written = false
+    let timer: { cancel: () => void } | undefined
+    // Writes the call's line (with its result's lines, when given), once. What the agent said
+    // before the call comes first, as in Claude Code's own view. The step's reply may not be
+    // read yet: the line waits for it, but never longer than STEP_WAIT_MS.
+    const emit = async (under: string[] = []) => {
+      if (written || !agentId) return
+      written = true
+      await pull($, agentId)
+      const step = held.get(agentId)?.step
+      if (step) {
+        await within($, STEP_WAIT_MS, step.done)
         await pull($, agentId)
-        const step = held.get(agentId)?.step
-        if (step) {
-          await within($, STEP_WAIT_MS, step.done)
-          await pull($, agentId)
-        }
-        await append($, agentId, '\n' + callLine(e as unknown as Record<string, unknown>, pane), id)
-      })
+      }
+      await append($, agentId, '\n' + line + under.map((row, i) => '\n' + (i === 0 ? '  ⎿  ' : '     ') + row).join(''), id)
     }
-    const result = await next(e)
     if (shown) {
-      later(agentId, async () => {
-        const rows = resultLines(tool, result as Record<string, any>)
-        if (rows.length === 0) return
-        // The log only grows: under its call while that is the last line, else named.
-        if (held.get(agentId)?.tail === id) await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' : '     ') + row).join('\n'), id)
-        else await append($, agentId, '  ⎿  ' + tool + ': ' + (rows[0] ?? ''))
-      })
+      const alone = pane.running === 0
+      pane.running++
+      if (alone) later(agentId, () => emit())
+      else {
+        // Another call of this agent is running: its line waits to be written with its result,
+        // but a call that runs long is shown anyway.
+        try {
+          timer = $.clock.after(HOLD_MS, () => later(agentId, () => emit()))
+        } catch {
+          later(agentId, () => emit())
+        }
+      }
     }
+    try {
+      const result = await next(e)
+      if (shown) {
+        timer?.cancel()
+        later(agentId, async () => {
+          const rows = resultLines(tool, result as Record<string, any>, e as unknown as Record<string, any>, pane)
+          if (!written) return emit(rows)
+          if (rows.length === 0) return
+          // The log only grows: under its call while that is the last line, else named with it.
+          if (held.get(agentId)?.tail === id) await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' : '     ') + row).join('\n'), id)
+          else await append($, agentId, rows.map((row, i) => (i === 0 ? '  ⎿  ' + line.slice(2) + ': ' : '     ') + row).join('\n'))
+        })
+      }
 
-    return result
+      return result
+    } finally {
+      if (shown) pane.running--
+    }
   })
 
   on('agent.report', async ($, e, next) => {
