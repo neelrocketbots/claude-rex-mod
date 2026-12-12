@@ -7,6 +7,10 @@
     {
       "name": "subagent-list",
       "source": "./units/subagent-list"
+    },
+    {
+      "name": "subagent-panes",
+      "source": "./units/subagent-panes"
     }
   ]
 }
