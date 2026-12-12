@@ -87,8 +87,30 @@ sub show {
   if ($used + $need <= $H) { print "\e[" . ($used + 1) . ";1H$out"; $used += $need }
   else { $used = $H; print "\e[" . $H . ";1H\n$out" }
 }
+# The task block: each line wrapped at the pane width behind a bar, the block cut to 8 display rows.
+sub wrap {
+  my ($t, $w) = @_; my ($cur, $cw, @rows) = ('', 0);
+  for my $ch (split //, decode('UTF-8', $t, Encode::FB_DEFAULT)) {
+    my $x = cols($ch);
+    if ($cw + $x > $w and $cw > 0) { push @rows, $cur; ($cur, $cw) = ('', 0) }
+    $cur .= $ch; $cw += $x;
+  }
+  push @rows, $cur;
+  map { encode('UTF-8', $_) } @rows;
+}
+sub block {
+  my $w = $C - 2; my @rows;
+  for my $l (@_) {
+    $l =~ s/\e[\]P_^X][^\a\e\n]*(?:\a|\e\\)?//g; $l =~ s/\e\[[0-?]*[ -\/]*[@-~]?//g; $l =~ s/\e[ -\/]*[0-~]?//g;
+    { my $u = decode('UTF-8', $l, sub { '' }); $u =~ s/[\x{80}-\x{9f}]//g; $l = encode('UTF-8', $u) } $l =~ s/[\x00-\x08\x0b-\x1f\x7f]//g;
+    (my $t = $l) =~ s/^\xe2\x94\x83 ?//;
+    push @rows, map { "\xe2\x94\x83 $_" } wrap($t, $w);
+  }
+  splice(@rows, 7, @rows - 7, "\xe2\x94\x83 \xe2\x80\xa6 +" . (@rows - 7) . " lines") if @rows > 8;
+  show($_) for @rows;
+}
 # A saved line: a group line (marker, id, space, text) or a plain one.
-sub replay { my ($e) = @_; if ($e =~ /^\x01(\S+) (.*)$/s) { show($2, $1) } else { show($e) } }
+sub replay { my ($e) = @_; if (ref $e) { block(@$e) } elsif ($e =~ /^\x01(\S+) (.*)$/s) { show($2, $1) } else { show($e) } }
 # A group line: replaces the last line with its id, in place when that is the last one shown.
 sub group {
   my ($id, $text) = @_;
@@ -107,12 +129,17 @@ sub pull {
   elsif (!-e $log) { $state = 'gone' if $state ne 'gone'; return 1 }
   seek($fh, 0, 1); my $got = 0;
   while (sysread($fh, my $chunk, 65536)) { $part .= $chunk; $got = 1 }
+  my @blk;
+  my $flush = sub { if (@blk) { push @seen, [@blk]; shift @seen if @seen > 2000; block(@blk); @blk = () } };
   while ($part =~ s/^([^\n]*)\n//) {
     my $ln = $1;
+    if ($ln =~ /^\xe2\x94\x83(?: |$)/) { push @blk, $ln; next }
+    $flush->();
     if ($ln =~ /^\x02/) { $tok = $1 if $ln =~ /^\x02tokens (\d+)\s*$/; next }
     if ($ln =~ /^\x01(\S+) (.*)$/s) { group($1, $2); next }
     push @seen, $ln; shift @seen if @seen > 2000; show($ln);
   }
+  $flush->();
   return $got;
 }
 sub key {

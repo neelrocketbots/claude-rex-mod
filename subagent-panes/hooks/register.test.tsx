@@ -1732,19 +1732,19 @@ test('detail: full writes each call with its result, no group lines', { options:
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n⏺ Bash(wc -l coupon.js)\n  ⎿  16 coupon.js\n')
 })
 
-test('the task is shown after the model, behind a bar, capped at 8 lines of 240 characters, with its paths shortened', async ($, on) => {
+test('the task is shown after the model and a blank row, behind a bar, capped at 40 lines of 240 characters, with its paths shortened', async ($, on) => {
   const seen = world(on, REX)
-  await spawnWith($, { prompt: '\n  Fix /work/proj/src/a.ts and \x1b[31m/home/u/b\x07.\n\n' + Array.from({ length: 9 }, (_, i) => 'line ' + (i + 3)).join('\n') + '\n\n' })
+  await spawnWith($, { prompt: '\n  Fix /work/proj/src/a.ts and \x1b[31m/home/u/b\x07.\n\nline 3\n\n' })
 
-  expect(seen.logs.get(LOG)).toBe(
-    'one\nhaiku-5-5\n┃   Fix src/a.ts and ~/b.\n┃ \n┃ line 3\n┃ line 4\n┃ line 5\n┃ line 6\n┃ line 7\n┃ line 8\n┃ … +3 lines\n',
-  )
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n┃   Fix src/a.ts and ~/b.\n┃ \n┃ line 3\n')
   await spawnWith($, { prompt: 'y'.repeat(300) })
-  const second = seen.logs.get(DIR + 'a2.log') as string
-  expect(second.split('\n')[2]).toBe('┃ ' + 'y'.repeat(239) + '…')
-  // exactly 8 lines are not cut
-  await spawnWith($, { prompt: 'a\nb\nc\nd\ne\nf\ng\nh' })
-  expect(seen.logs.get(DIR + 'a3.log')).toBe('one\nhaiku-5-5\n┃ a\n┃ b\n┃ c\n┃ d\n┃ e\n┃ f\n┃ g\n┃ h\n')
+  expect((seen.logs.get(DIR + 'a2.log') as string).split('\n')[3]).toBe('┃ ' + 'y'.repeat(239) + '…')
+  // exactly 40 lines are not cut, 45 are cut to 40 and a count
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => 'l' + i).join('\n')
+  await spawnWith($, { prompt: lines(40) })
+  expect((seen.logs.get(DIR + 'a3.log') as string).split('\n').slice(3)).toEqual([...lines(40).split('\n').map(row => '┃ ' + row), ''])
+  await spawnWith($, { prompt: lines(45) })
+  expect((seen.logs.get(DIR + 'a4.log') as string).split('\n').slice(-3)).toEqual(['┃ l39', '┃ … +5 lines', ''])
 })
 
 test('the output tokens of the steps are summed and sent as a status line when they change, and once more at the report', async ($, on) => {

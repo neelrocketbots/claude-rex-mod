@@ -69,7 +69,8 @@ type Group = { id: string; parts: Map<string, { name: string; n: number }>; fail
 const short = (model?: string) => (model ?? '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
 
 const MAX_SUMMARY = 80
-const MAX_PROMPT_LINES = 8
+// The viewer wraps and cuts the task to what fits; the mod only bounds what it writes.
+const MAX_PROMPT_LINES = 40
 // Markers the viewer reads: a group line (id after it) replaces its last version; a status line is never scrolled.
 const GROUP = '\x01'
 const STATUS = '\x02'
@@ -190,7 +191,8 @@ const promptBlock = (prompt: string, dirs: { root: string; home: string }) => {
   const shown = rows.slice(0, MAX_PROMPT_LINES).map(row => '┃ ' + cap(row))
   if (rows.length > MAX_PROMPT_LINES) shown.push('┃ … +' + (rows.length - MAX_PROMPT_LINES) + ' lines')
 
-  return shown.join('\n') + '\n'
+  // A blank row separates the block from the model line.
+  return '\n' + shown.join('\n') + '\n'
 }
 
 // One word to address the subagent by: stripped, cut at the first space, 30 characters.
