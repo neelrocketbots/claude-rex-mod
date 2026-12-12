@@ -1,0 +1,12 @@
+{
+  "name": "claude-rex-mod",
+  "owner": {
+    "name": "Neel Singh"
+  },
+  "plugins": [
+    {
+      "name": "subagent-list",
+      "source": "./units/subagent-list"
+    }
+  ]
+}
