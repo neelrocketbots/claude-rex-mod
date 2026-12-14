@@ -38,6 +38,8 @@ const world = (
     stepOutput: undefined as undefined | number,
     // how many of the next Rex size calls are refused before they run
     sizeRefusals: 0,
+    // the session's agents as $.agent.list() answers them
+    agents: [] as Array<Record<string, unknown>>,
   }
   let made = 0
   let layout: any = { rect: [0, 0, 1, 1], block_id: 'block:me' }
@@ -159,6 +161,7 @@ const world = (
   on('tool.call', async (_: unknown, e: any) => (await seen.answer?.(e)) ?? { result: {} })
   on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
   on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
+  on('agent.list', () => ({ value: seen.agents }))
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
 
   return seen
@@ -2077,4 +2080,90 @@ test('a pane that opens cleanly writes no why.txt', async ($, on) => {
 
   expect(splits(seen.runs).length).toBe(1)
   expect(seen.logs.has(WHY)).toBe(false)
+})
+
+// A forked skill's agent: the engine lists it, and no agent.spawn is raised for it.
+const FORK = { id: 'f1', description: '/code-review', model: 'claude-opus-5-5', name: 'code-review', kind: 'local_agent', status: 'running', type: 'general-purpose' }
+const FORK_LOG = DIR + 'f1.log'
+
+test('a forked skill, which has no spawn, gets its pane at its first call, headed by its skill text', { options: { detail: 'full' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.agents = [FORK]
+
+  await wake($, 'f1', 'Base directory for this skill: /plugins/x/skills/review\n\nReview the diff.')
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'f1' })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs)).toEqual(['block:me --split=right'])
+  expect(seen.logs.get(FORK_LOG)).toBe('/code-review\nopus-5-5\n\n┃ Review the diff.\n\n⏺ Bash(ls)\n')
+})
+
+test('a forked skill pane closes 20 s after its report', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.agents = [FORK]
+
+  await wake($, 'f1', 'Review the diff.')
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'f1' })
+  await clock.advance(0)
+  await settle()
+  await report($, 'f1', 'completed', 'No issues.')
+  await clock.advance(20000)
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(seen.logs.has(FORK_LOG)).toBe(false)
+})
+
+test('a call from an agent the engine does not list opens nothing', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'x9' })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs)).toEqual([])
+})
+
+test('a spawned agent whose pane closed is not taken up again by a later call', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.agents = [{ ...FORK, id: 'a1', description: 'one' }]
+
+  await spawn($, 'one')
+  await report($, 'a1', 'completed')
+  await clock.advance(20000)
+  await settle()
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('an opening with no room says how big the session pane was in why.txt', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, { columns: 60, rows: 20, cell_width_px: 8, cell_height_px: 16 })
+
+  await spawn($, 'one')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs)).toEqual([])
+  expect(seen.logs.get(WHY)).toContain('no room in the window')
+  expect(seen.logs.get(WHY)).toContain('session pane 60x20')
+})
+
+test('a session pane no Rex window draws is named so in why.txt', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, { columns: 80, rows: 24, cell_width_px: 8, cell_height_px: 16, owner: null } as never)
+
+  await spawn($, 'one')
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(WHY)).toContain('session pane 80x24, not drawn by any Rex window')
 })

@@ -154,7 +154,11 @@ const rex = (sys: Sys, session: string): Terminal => {
       const windowId = (listed?.blocks ?? []).find((b: any) => b.block_id === session)?.window_id
       if (!windowId) return undefined
 
-      return choosePlace(await call('window', 'inspect', windowId, '--json'), size, session, req)
+      const place = choosePlace(await call('window', 'inspect', windowId, '--json'), size, session, req)
+      // No place: say how big the session pane was, and whether any Rex window draws it.
+      if (!place || place === 'full') sys.note?.('session pane ' + size.columns + 'x' + size.rows + (size.owner === null ? ', not drawn by any Rex window' : ''))
+
+      return place
     },
     split: async (place, label, argv) => {
       const made = await call(

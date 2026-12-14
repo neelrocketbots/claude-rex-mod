@@ -445,6 +445,13 @@ type Spawned = Parameters<typeof track>[1]
 // calls aborted once the spawn has started, so its log and pane wait for its first tool call,
 // whose $ runs them. Tried once there; dropped when the agent reports or the session ends.
 const pending = new Map<string, Spawned>()
+// Agents the mod has followed or looked up, by id: a later call of theirs is not taken up again.
+const looked = new Set<string>()
+// The text an agent's turn started with, kept for one with no spawn (a forked skill's) until its first call.
+const opening = new Map<string, string>()
+// A skill's text without the line the engine puts first, naming the skill's folder.
+const skillText = (text: string) => text.replace(/^Base directory for this skill: [^\n]*\n+/, '')
+
 // Teammates that went idle, by id, with their idle pane: the next turn a message wakes is followed
 // again, in a fresh pane that reads on from where the idle one stopped.
 const resting = new Map<string, Pane>()
@@ -469,6 +476,7 @@ const woke = (text: string) => {
 // Follows a started agent: its log now, its pane in the queue's turn, in spawn order. Where the
 // log cannot be set up and `retry` is set, the agent is kept for its first tool call.
 const follow = async ($: EngineInterface, input: Spawned, retry: boolean) => {
+  looked.add(input.agentId)
   // The place in the queue is taken now, in spawn order; the work behind it is detached.
   let tracked: (found: { agent: Pane; title: string } | undefined) => void = () => {}
   const found = new Promise<{ agent: Pane; title: string } | undefined>(resolve => {
@@ -673,6 +681,18 @@ export const register: Register = (on, options) => {
       pending.delete(agentId)
       await follow($, late, false)
     }
+    // An agent with no spawn (a forked skill, such as /code-review's reviewer) is followed from
+    // its first call, as the engine lists it, headed by the text its turn started with.
+    if (!off && agentId && !late && !looked.has(agentId) && !held.has(agentId)) {
+      looked.add(agentId)
+      const info = (await $.agent.list().catch(() => [])).find(a => a.id === agentId)
+      const prompt = skillText(opening.get(agentId) ?? '')
+      opening.delete(agentId)
+      if (info) {
+        const input = { agentId, title: info.description || info.name || 'subagent', model: info.model ?? '', prompt, name: addressee(info.name) || addressee(info.type), spawnedAt: ++clockSeq }
+        await follow($, input, false)
+      }
+    }
     const tool = String(e.tool)
     const pane = agentId ? held.get(agentId) : undefined
     // The call's own line is written as it starts; the mod's internal tools are not shown.
@@ -812,6 +832,7 @@ export const register: Register = (on, options) => {
   // more), and the turn gets a fresh one headed by the message. One never followed yet is too.
   on('turn.start', async ($, e, next) => {
     const agentId = e.agentId
+    if (!off && agentId && !looked.has(agentId) && !held.has(agentId)) opening.set(agentId, e.text)
     const was = agentId ? resting.get(agentId) : undefined
     const woken = was?.spawn ?? (agentId ? pending.get(agentId) : undefined)
     if (!off && agentId && woken) {
@@ -864,6 +885,8 @@ export const register: Register = (on, options) => {
     held.clear()
     pending.clear()
     resting.clear()
+    looked.clear()
+    opening.clear()
     waiting.length = 0
     await Promise.all(
       panes.map(async pane => {
