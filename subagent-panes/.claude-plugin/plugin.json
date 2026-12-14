@@ -1,6 +1,6 @@
 {
   "name": "subagent-panes",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Opens a terminal pane per subagent that follows its tool calls and report, and sends what you type there to the subagent",
   "author": {
     "name": "Neel Singh"
