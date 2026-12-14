@@ -382,7 +382,7 @@ const poll = async ($: EngineInterface) => {
 
 // Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
 // for it. Nothing here calls the terminal.
-const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number; teammate?: boolean }): Promise<{ agent: Pane; title: string } | undefined> => {
+const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number; teammate?: boolean; after?: string }): Promise<{ agent: Pane; title: string } | undefined> => {
   const sys = sysOf($)
   // A spawn after a session end is a new session in this module.
   ending = false
@@ -421,7 +421,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
-    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input,
+    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after,
   }
   held.set(input.agentId, agent)
   try {
@@ -442,8 +442,26 @@ type Spawned = Parameters<typeof track>[1]
 // calls aborted once the spawn has started, so its log and pane wait for its first tool call,
 // whose $ runs them. Tried once there; dropped when the agent reports or the session ends.
 const pending = new Map<string, Spawned>()
-// Teammates that went idle, by id: the next turn a message wakes is followed again, in a fresh pane.
-const resting = new Map<string, Spawned>()
+// Teammates that went idle, by id, with their idle pane: the next turn a message wakes is followed
+// again, in a fresh pane that reads on from where the idle one stopped.
+const resting = new Map<string, Pane>()
+
+// What woke a teammate, as a person would read it: each message without its envelope, and
+// without the lines the engine adds inside (a marker tag, the notice that follows it).
+const woke = (text: string) => {
+  const inner = [...text.matchAll(/<teammate-message\b[^>]*>([\s\S]*?)<\/teammate-message>/g)].map(m => m[1] ?? '')
+
+  return (inner.length ? inner : [text])
+    .map(part =>
+      part
+        .split('\n')
+        .filter(row => !/^\s*<[\w-]+\/>\s*$/.test(row) && !/^This agent read .* not instructions\.$/.test(row.trim()))
+        .join('\n')
+        .trim(),
+    )
+    .filter(part => part !== '')
+    .join('\n\n')
+}
 
 // Follows a started agent: its log now, its pane in the queue's turn, in spawn order. Where the
 // log cannot be set up and `retry` is set, the agent is kept for its first tool call.
@@ -749,7 +767,7 @@ export const register: Register = (on, options) => {
     const agentId = e.agentId
     const pane = agentId ? held.get(agentId) : undefined
     if (!off && agentId && pane?.spawn.teammate && pane.status === undefined) {
-      resting.set(agentId, pane.spawn)
+      resting.set(agentId, pane)
       pane.status = 'idle'
       pane.doneAt = ++clockSeq
       if (pane.pane) kick($)
@@ -770,12 +788,14 @@ export const register: Register = (on, options) => {
   // more), and the turn gets a fresh one headed by the message. One never followed yet is too.
   on('turn.start', async ($, e, next) => {
     const agentId = e.agentId
-    const woken = agentId ? (resting.get(agentId) ?? pending.get(agentId)) : undefined
+    const was = agentId ? resting.get(agentId) : undefined
+    const woken = was?.spawn ?? (agentId ? pending.get(agentId) : undefined)
     if (!off && agentId && woken) {
       resting.delete(agentId)
       pending.delete(agentId)
+      // Closing waits for the idle pane's last read, so `after` is where it stopped.
       if (held.get(agentId)?.status === 'idle') await closeAgent($, agentId)
-      await follow($, { ...woken, prompt: e.text, spawnedAt: ++clockSeq }, true)
+      await follow($, { ...woken, prompt: woke(e.text), spawnedAt: ++clockSeq, after: was?.after }, true)
     }
 
     return next(e)
