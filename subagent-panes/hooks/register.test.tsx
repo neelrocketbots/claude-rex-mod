@@ -36,6 +36,8 @@ const world = (
     aborting: false,
     // while set, each turn step reports this many output tokens
     stepOutput: undefined as undefined | number,
+    // how many of the next Rex size calls are refused before they run
+    sizeRefusals: 0,
   }
   let made = 0
   let layout: any = { rect: [0, 0, 1, 1], block_id: 'block:me' }
@@ -130,6 +132,10 @@ const world = (
     if (mode.moveFails && argv[1] === 'block' && argv[2] === 'move') return { value: { exitCode: 1, stdout: '', stderr: 'cannot move' } }
     let out: unknown = null
     // the session's own pane shrinks as the window is split
+    if (argv[1] === 'block' && argv[2] === 'call' && seen.sizeRefusals > 0) {
+      seen.sizeRefusals--
+      throw new Error('subagent-panes: $.process.run(rex) refused')
+    }
     if (argv[1] === 'block' && argv[2] === 'call') {
       const [, , w, h] = find(layout, 'block:me') as [number, number, number, number]
       out = { ...size, columns: size.columns * w, rows: size.rows * h }
@@ -180,6 +186,8 @@ const DIR = '/home/u/.cache/claude-subagent-panes/s1/'
 const LOG = DIR + 'a1.log'
 const INBOX = DIR + 'a1.in'
 const splits = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[1] === 'split').map(argv => argv[3] + ' ' + argv[4])
+// The files the agents left: why.txt, which outlives them on purpose, is not one.
+const agentFiles = (logs: Map<string, string>) => [...logs.keys()].filter(path => !path.endsWith('/why.txt'))
 const closed = (runs: string[][], argv0: string) => runs.filter(argv => argv.join(' ') === argv0).length
 
 test('in Rex, a subagent gets a pane beside the session and its calls are logged there', { options: { detail: 'full' } }, async ($, on) => {
@@ -256,7 +264,7 @@ test('outside a terminal, nothing is run', async ($, on) => {
   await report($, 'a1', 'completed')
 
   expect(runs.length).toBe(0)
-  expect(logs.size).toBe(0)
+  expect(agentFiles(logs).length).toBe(0)
 })
 
 test('panes: off opens nothing in any terminal', { options: { panes: 'off' } }, async ($, on) => {
@@ -309,7 +317,7 @@ test('Rex, a pane too small to split is left alone, no pane is opened, and the l
   await report($, 'a1', 'completed')
   await clock.advance(0)
 
-  expect(logs.size).toBe(0)
+  expect(agentFiles(logs).length).toBe(0)
 })
 
 test('Rex, a pane that is not wide, whose half width fits and half height does not, splits right', async ($, on) => {
@@ -339,7 +347,7 @@ test('Rex answers nothing: the spawn still resolves, no pane is opened and no lo
   await clock.advance(0)
 
   expect(started.agentId).toBe('a1')
-  expect(logs.size).toBe(0)
+  expect(agentFiles(logs).length).toBe(0)
 })
 
 test('tmux, a tall pane is split below and a pane too small is not split', async ($, on) => {
@@ -370,7 +378,7 @@ test('tmux failing opens no pane and leaves no log after the report', async ($, 
   await spawn($, 'one')
   await report($, 'a1', 'failed')
   await clock.advance(0)
-  expect(logs.size).toBe(0)
+  expect(agentFiles(logs).length).toBe(0)
 })
 
 test('tool calls and the report reach the log, and a completed pane closes 20 s after the report with its files', async ($, on) => {
@@ -433,7 +441,7 @@ test('the end closes the rest at once, as stopped when they never reported, and 
   expect(closed(runs, 'rex block close block:n1')).toBe(1)
   expect(closed(runs, 'rex block close block:n2')).toBe(1)
   expect(closed(runs, 'rex block close block:n3')).toBe(0)
-  expect([...logs.keys()]).toEqual([])
+  expect(agentFiles(logs)).toEqual([])
 })
 
 test('a pane is closed once: a timer firing after the end does nothing', async ($, on) => {
@@ -1189,7 +1197,7 @@ test('an opening that takes over 5000 ms is given up, the queue goes on, and the
   await spawnOnly($, 'two')
   await settle()
   await clock.advance(4999)
-  expect(seen.logs.size).toBe(2)
+  expect(agentFiles(seen.logs).length).toBe(2)
   await clock.advance(1)
   // the abandoned call is waited for up to 3000 ms before the next opening starts, which has its own 5000 ms
   await clock.advance(3000)
@@ -1199,7 +1207,7 @@ test('an opening that takes over 5000 ms is given up, the queue goes on, and the
   await report($, 'a2', 'completed')
   await clock.advance(0)
 
-  expect(seen.logs.size).toBe(0)
+  expect(agentFiles(seen.logs).length).toBe(0)
 })
 
 test('ten spawned at once whose agents report before most panes open each get a pane, in spawn order, none reusing another', async ($, on) => {
@@ -1300,7 +1308,7 @@ test('the session end drops the queue: panes not yet opened are not opened and t
   // the one being opened when the session ended is closed again; the others never start
   expect(scripts.filter(script => script.includes('split ')).length).toBe(1)
   expect(scripts.filter(script => script.includes('close target')).length).toBe(1)
-  expect(seen.logs.size).toBe(0)
+  expect(agentFiles(seen.logs).length).toBe(0)
 })
 
 test('ten spawned together, nine reported before the tenth is set up: the tenth splits an agent pane, not the session pane, and closes nothing', async ($, on) => {
@@ -1453,7 +1461,7 @@ test('the session end drops the waiting openings and leaves no files', async ($,
   await clock.advance(0)
   await settle()
 
-  expect(seen.logs.size).toBe(0)
+  expect(agentFiles(seen.logs).length).toBe(0)
   expect(splits(seen.runs).length).toBe(4)
   expect(rexCalls(seen.runs) - calls).toBeLessThanOrEqual(4)
 })
@@ -1556,7 +1564,7 @@ test('the session end waits for the opening in flight and leaves no pane open un
   // one split was in flight and its pane is closed again; the second never starts
   expect(scripts.filter(script => script.includes('split ')).length).toBe(1)
   expect(scripts.filter(script => script.includes('close target')).length).toBe(1)
-  expect(seen.logs.size).toBe(0)
+  expect(agentFiles(seen.logs).length).toBe(0)
 })
 
 test('the session end does not wait longer than 3000 ms for an opening', async ($, on) => {
@@ -1571,7 +1579,7 @@ test('the session end does not wait longer than 3000 ms for an opening', async (
   await clock.advance(3000)
   await ended
 
-  expect(seen.logs.size).toBe(0)
+  expect(agentFiles(seen.logs).length).toBe(0)
 })
 
 test('Rex, a slot that is gone when the split runs: the opening is planned again without it', async ($, on) => {
@@ -2011,4 +2019,61 @@ test('a teammate woken before its idle pane closes does not repeat that pane eit
 
   expect(seen.logs.get(LOG)).not.toContain('⏺ done\n')
   expect(seen.logs.get(LOG)).toContain('⏺ done2')
+})
+
+const WHY = DIR + 'why.txt'
+
+test('a size call refused once is asked again, and the pane opens', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  seen.sizeRefusals = 1
+  await spawn($, 'one')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs)).toEqual(['block:me --split=right'])
+})
+
+test('a size call refused twice: the pane opens on an assumed size, and why.txt says so with the error', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  seen.sizeRefusals = 2
+  await spawn($, 'one')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(1)
+  expect(seen.logs.get(WHY)).toContain('a1 (one): opened')
+  expect(seen.logs.get(WHY)).toContain('rex block call: ')
+  expect(seen.logs.get(WHY)).toContain('size assumed')
+})
+
+test('a pane that cannot open says why in why.txt, which stays after the report', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX, undefined, { broken: true })
+
+  await spawn($, 'one')
+  await clock.advance(0)
+  await settle()
+  await report($, 'a1', 'completed')
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(WHY)).toContain('a1 (one): no pane')
+  expect(seen.logs.get(WHY)).toContain('rex block ls exited 1')
+  expect(seen.logs.has(LOG)).toBe(false)
+})
+
+test('a pane that opens cleanly writes no why.txt', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  await spawn($, 'one')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(1)
+  expect(seen.logs.has(WHY)).toBe(false)
 })
