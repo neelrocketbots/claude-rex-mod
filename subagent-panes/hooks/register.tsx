@@ -22,7 +22,8 @@ const MAX_LINE = 240
 const MAX_REPLY_LINES = 12
 const MAX_REPLY_CHARS = 1200
 
-type Status = 'completed' | 'failed' | 'stopped'
+// A teammate between turns is idle: shown finished, closed like a completed pane, and given a fresh one when a message wakes it.
+type Status = 'completed' | 'failed' | 'stopped' | 'idle'
 // An agent the mod follows. Its log is written from the spawn on; its pane (a terminal's
 // id for it) comes later, from the queue, and may never come.
 type Pane = {
@@ -61,6 +62,8 @@ type Pane = {
   out: number
   // The word the input line is addressed to: the agent's name, else its type, else none.
   name: string
+  // What it was followed from: a teammate woken from idle is followed again from it.
+  spawn: Spawned
 }
 
 // The tool calls between two sentences, shown as one growing line: parts in order of first use.
@@ -379,7 +382,7 @@ const poll = async ($: EngineInterface) => {
 
 // Starts the agent's log at its spawn, so nothing it does is lost whether or not a pane opens
 // for it. Nothing here calls the terminal.
-const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number }): Promise<{ agent: Pane; title: string } | undefined> => {
+const track = async ($: EngineInterface, input: { agentId: string; title: string; model: string; prompt: string; name: string; spawnedAt: number; teammate?: boolean }): Promise<{ agent: Pane; title: string } | undefined> => {
   const sys = sysOf($)
   // A spawn after a session end is a new session in this module.
   ending = false
@@ -418,7 +421,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
-    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name,
+    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input,
   }
   held.set(input.agentId, agent)
   try {
@@ -439,6 +442,8 @@ type Spawned = Parameters<typeof track>[1]
 // calls aborted once the spawn has started, so its log and pane wait for its first tool call,
 // whose $ runs them. Tried once there; dropped when the agent reports or the session ends.
 const pending = new Map<string, Spawned>()
+// Teammates that went idle, by id: the next turn a message wakes is followed again, in a fresh pane.
+const resting = new Map<string, Spawned>()
 
 // Follows a started agent: its log now, its pane in the queue's turn, in spawn order. Where the
 // log cannot be set up and `retry` is set, the agent is kept for its first tool call.
@@ -591,6 +596,8 @@ const openOnce = async (
 const closeAgent = async ($: EngineInterface, agentId: string) => {
   const agent = held.get(agentId)
   if (!agent) return
+  // Closed early (a teammate woken): its timer must not close what is held under its id next.
+  agent.timer?.cancel()
   held.delete(agentId)
   try {
     if (agent.pane) await agent.terminal.close(agent.pane)
@@ -609,7 +616,7 @@ export const register: Register = (on, options) => {
     if (!off && 'agentId' in started && started.agentId) {
       // The moment of the spawn is taken now, before any wait: a report that comes while this
       // agent's log is being set up must not make that agent's pane a slot for it.
-      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, prompt: e.prompt, name: addressee(e.name) || addressee(e.subagentType), spawnedAt: ++clockSeq }
+      const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, prompt: e.prompt, name: addressee(e.name) || addressee(e.subagentType), spawnedAt: ++clockSeq, teammate: e.isTeammate === true }
       await follow($, input, true)
     }
 
@@ -709,6 +716,7 @@ export const register: Register = (on, options) => {
     const agentId = e.agentId
     const status = e.status
     pending.delete(agentId)
+    resting.delete(agentId)
     const mine = held.get(agentId)
     if (mine) {
       mine.status = status
@@ -732,6 +740,45 @@ export const register: Register = (on, options) => {
     })
 
     return report
+  })
+
+  // A teammate's turn ends with it idle until a message wakes it (it sends no report then):
+  // its pane is finished as a report would finish it, and closes 20 s later.
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    const agentId = e.agentId
+    const pane = agentId ? held.get(agentId) : undefined
+    if (!off && agentId && pane?.spawn.teammate && pane.status === undefined) {
+      resting.set(agentId, pane.spawn)
+      pane.status = 'idle'
+      pane.doneAt = ++clockSeq
+      if (pane.pane) kick($)
+      later(agentId, async () => {
+        if (held.get(agentId) !== pane) return
+        await pull($, agentId).catch(() => undefined)
+        await tokens($, [pane], true).catch(() => undefined)
+        await append($, agentId, '\n✓ idle')
+        armClose($, pane)
+        if (pane.gaveUp) giveUp($, pane)
+      })
+    }
+
+    return done
+  })
+
+  // A message woke a teammate: its idle pane, if still open, is closed (its viewer takes no
+  // more), and the turn gets a fresh one headed by the message. One never followed yet is too.
+  on('turn.start', async ($, e, next) => {
+    const agentId = e.agentId
+    const woken = agentId ? (resting.get(agentId) ?? pending.get(agentId)) : undefined
+    if (!off && agentId && woken) {
+      resting.delete(agentId)
+      pending.delete(agentId)
+      if (held.get(agentId)?.status === 'idle') await closeAgent($, agentId)
+      await follow($, { ...woken, prompt: e.text, spawnedAt: ++clockSeq }, true)
+    }
+
+    return next(e)
   })
 
   // What the agent says is read after each step of its loop, detached like the rest.
@@ -772,6 +819,7 @@ export const register: Register = (on, options) => {
     // Panes not yet opened are not opened: the queue finds nothing held, and nothing waits.
     held.clear()
     pending.clear()
+    resting.clear()
     waiting.length = 0
     await Promise.all(
       panes.map(async pane => {
