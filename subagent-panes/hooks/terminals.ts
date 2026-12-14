@@ -4,6 +4,8 @@ import { choosePlace, plan, type Cells, type PanesFull, type PanesOpen, type Pan
 // terminal call carries.
 export type Sys = {
   run: (argv: string[], stdin?: string) => Promise<{ exitCode: number; stdout: string }>
+  // Told what went wrong in a terminal call, in a few words, so a pane that does not open can say why.
+  note?: (line: string) => void
 }
 
 // A terminal answers where the next pane goes (the slot of a finished pane, the share of
@@ -121,19 +123,33 @@ const iterm = (sys: Sys, session: string): Terminal => ({
   },
 })
 
-// Each Rex command answers null when it fails or prints nothing.
+// The session pane's size when Rex will not say it: the opening goes on rather than give up.
+const ASSUMED_SIZE = { columns: 160, rows: 48, cell_width_px: 7, cell_height_px: 14 }
+
+// Each Rex command answers null when it fails or prints nothing; a failure is noted.
 const rex = (sys: Sys, session: string): Terminal => {
   const call = async (...argv: string[]): Promise<any> => {
+    const what = 'rex ' + argv.slice(0, 2).join(' ')
     try {
-      return JSON.parse((await sys.run(['rex', ...argv])).stdout || 'null')
-    } catch {
+      const out = await sys.run(['rex', ...argv])
+      if (out.exitCode !== 0) sys.note?.(what + ' exited ' + out.exitCode)
+
+      return JSON.parse(out.stdout || 'null')
+    } catch (error) {
+      sys.note?.(what + ': ' + String((error as Error)?.message ?? error))
+
       return null
     }
   }
 
   return {
     place: async req => {
-      const size = await call('block', 'call', '-b', session, 'size')
+      // Asked twice: a refusal or a hiccup must not cost the pane.
+      let size = (await call('block', 'call', '-b', session, 'size')) ?? (await call('block', 'call', '-b', session, 'size'))
+      if (!size?.columns || !size.rows) {
+        sys.note?.('size assumed ' + ASSUMED_SIZE.columns + 'x' + ASSUMED_SIZE.rows)
+        size = ASSUMED_SIZE
+      }
       const listed = await call('block', 'ls', '--json')
       const windowId = (listed?.blocks ?? []).find((b: any) => b.block_id === session)?.window_id
       if (!windowId) return undefined

@@ -62,6 +62,8 @@ type Pane = {
   out: number
   // The word the input line is addressed to: the agent's name, else its type, else none.
   name: string
+  // What went wrong in the current opening, written to why.txt when it ends badly or oddly.
+  notes: string[]
   // What it was followed from: a teammate woken from idle is followed again from it.
   spawn: Spawned
 }
@@ -388,6 +390,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   ending = false
   const home = await $.env.get('HOME')
   if (!home || (await $.env.get('SUBAGENT_PANES')) === 'off' || held.has(input.agentId)) return undefined
+  const notes: string[] = []
   const terminal = detect(
     {
       TMUX_PANE: await $.env.get('TMUX_PANE'),
@@ -395,7 +398,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
       TERM_PROGRAM: await $.env.get('TERM_PROGRAM'),
       REX_BLOCK: await $.env.get('REX_BLOCK'),
     },
-    sys,
+    { ...sys, note: line => void notes.push(line) },
   )
   if (!terminal) return undefined
   const dir = home + '/.cache/claude-subagent-panes/' + (await $.session.id())
@@ -421,7 +424,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
-    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after,
+    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after, notes,
   }
   held.set(input.agentId, agent)
   try {
@@ -490,8 +493,20 @@ const follow = async ($: EngineInterface, input: Spawned, retry: boolean) => {
 // Opens the agent's pane, in the queue's turn. Its terminal calls are given up after
 // OPEN_LIMIT_MS; a full window is not waited for here but by the waiting list. Returns true
 // while the agent is waiting.
+// Why openings ended without a pane, or opened only on a guess: one line each, per session folder.
+// Kept in why.txt beside the logs (the sweep takes only .log and .in files), so it outlives them.
+const whys = new Map<string, string[]>()
+const explain = async ($: EngineInterface, agent: Pane, outcome: string) => {
+  const file = agent.log.slice(0, agent.log.lastIndexOf('/') + 1) + 'why.txt'
+  const lines = whys.get(file) ?? []
+  whys.set(file, lines)
+  lines.push(new Date().toISOString() + ' ' + agent.id + ' (' + agent.title + '): ' + [outcome, ...agent.notes].join('; '))
+  await $.fs.write(file, lines.join('\n') + '\n').catch(() => undefined)
+}
+
 const place = async ($: EngineInterface, agent: Pane): Promise<boolean> => {
   if (ending) return false
+  agent.notes.length = 0
   const ctl = { over: false }
   let settled = false
   const run = openPane($, agent, agent.title, ctl).catch(() => undefined).finally(() => {
@@ -503,6 +518,10 @@ const place = async ($: EngineInterface, agent: Pane): Promise<boolean> => {
   // Given up: its outstanding terminal call is waited for (it is bounded) before the next opening starts.
   if (!settled) await within($, LIMIT.timeoutMs, run)
   if (result === 'wait' && held.get(agent.id) === agent) return true
+  if (!settled) agent.notes.push('timed out after ' + OPEN_LIMIT_MS + ' ms')
+  // An opening the session's end cut short has nothing to explain.
+  if (!agent.pane && !ending) await explain($, agent, 'no pane')
+  else if (agent.pane && agent.notes.length) await explain($, agent, 'opened')
   if (!agent.pane) giveUp($, agent)
 
   return false
@@ -577,8 +596,12 @@ const openOnce = async (
   })
   if (plan === 'full') {
     // Waits only when some pane has a running subagent, which will finish: else nothing would free room.
-    return { wait: live() && mine.some(p => p.status === undefined) }
+    const wait = live() && mine.some(p => p.status === undefined)
+    if (!wait) agent.notes.push('no room in the window')
+
+    return { wait }
   }
+  if (!plan) agent.notes.push('no place: the terminal did not say where')
   if (!plan || !live()) return {}
   // The viewer script is in the mod's own folder; without it the pane only tails.
   const env = await $.process.hookEnv().catch(() => ({}) as Record<string, string>)
@@ -586,6 +609,7 @@ const openOnce = async (
   if (!live()) return {}
   const pane = await agent.terminal.split(plan.place, 'agent:' + head(title, 40), ['/bin/sh', '-c', PANE_COMMAND, 'sh', script, agent.log, agent.inbox, agent.name])
   if (!pane) {
+    agent.notes.push('the split opened no pane')
     // No answer from an agent pane: it may be gone; plan once more without it. The session's own pane is never an anchor to retry.
     const agentAnchor = mine.some(p => p.pane === plan.place.anchor)
 

@@ -59,6 +59,8 @@ A pane closes 20 seconds after its subagent reports `completed` or `stopped` (or
 
 The `detail` option is `summary` (the default) or `full`. Either turns the mod off: the `panes` option (`on` by default, or `off`), and the environment variable `SUBAGENT_PANES=off`. Changing the option reloads the mod; panes open at that moment are left for you to close. Run for real in Rex only: tmux and iTerm2 have run against fakes, and tmux below 3.0 has not been tried.
 
+When a pane does not open, or opens only on a guess, the mod says why in `~/.cache/claude-subagent-panes/<session id>/why.txt`: one line per opening, with the terminal calls that failed and their errors. In Rex, if the session pane's size cannot be read (asked twice), the pane opens as if the pane were 160×48 rather than not at all.
+
 ## Development and licence
 
 `bash scripts/check.sh` validates and tests the mod (CI runs it on macOS). Apache-2.0, see `LICENSE`.
