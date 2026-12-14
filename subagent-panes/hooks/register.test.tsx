@@ -32,6 +32,8 @@ const world = (
     // while set, writing the log of this agent answers only once it settles
     writeGate: undefined as undefined | { path: string; wait: Promise<void> },
     down: false,
+    // while set, every process run is aborted, as the engine aborts a teammate's spawn's $.process.run
+    aborting: false,
     // while set, each turn step reports this many output tokens
     stepOutput: undefined as undefined | number,
   }
@@ -92,6 +94,7 @@ const world = (
     seen.runs.push(argv)
     seen.limits.push(e.init?.timeoutMs)
     if (seen.down) throw new Error('host down')
+    if (seen.aborting) throw new Error('subagent-panes: $.process.run(' + argv[0] + ') aborted')
     if (mode.throws === true || (mode.throws === 'append' && argv[0] === '/bin/sh' && argv[1] === '-c' && argv[2]?.startsWith('cat'))) throw new Error('host down')
     if (mode.hangOn && argv[0] === mode.hangOn) return new Promise(() => undefined)
     // an append that never answers
@@ -1786,4 +1789,53 @@ test('the input line is addressed to the agent name, else its type, else nobody;
   await spawnWith($, { name: 'n'.repeat(40) })
 
   expect(['a1', 'a2', 'a3', 'a4', 'a5'].map(addressed)).toEqual(['reviewer', 'general-purpose', '', 'two', 'n'.repeat(30)])
+})
+
+
+test('a teammate, whose spawn cannot run processes, gets its pane at its first tool call, which is logged', { options: { detail: 'full' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  seen.aborting = true
+  await spawn($, 'Teammate probe')
+  expect(splits(seen.runs)).toEqual([])
+
+  seen.aborting = false
+  await $.tool.call({ tool: 'Bash', command: 'echo hi', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs)).toEqual(['block:me --split=right'])
+  expect(seen.logs.get(LOG)).toBe('Teammate probe\nhaiku-5-5\n\n⏺ Bash(echo hi)\n')
+})
+
+test('an agent taken up at its first call is taken up once: its next calls open no second pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  seen.aborting = true
+  await spawn($, 'Teammate probe')
+  seen.aborting = false
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await $.tool.call({ tool: 'Bash', command: 'pwd', agentId: 'a1' })
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('an agent that reports before any call is not taken up later, and leaves no log', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  seen.aborting = true
+  await spawn($, 'Teammate probe')
+  seen.aborting = false
+  await report($, 'a1', 'completed')
+  await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' })
+  await clock.advance(20000)
+  await settle()
+
+  expect(splits(seen.runs)).toEqual([])
+  expect(seen.logs.has(LOG)).toBe(false)
 })

@@ -433,6 +433,37 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
 // Openings that found the window full, in spawn order. They wait for a pane to finish or close.
 const waiting: Pane[] = []
 
+type Spawned = Parameters<typeof track>[1]
+
+// Agents whose spawn could not be followed, by id. A teammate's spawn has its $.process.run
+// calls aborted once the spawn has started, so its log and pane wait for its first tool call,
+// whose $ runs them. Tried once there; dropped when the agent reports or the session ends.
+const pending = new Map<string, Spawned>()
+
+// Follows a started agent: its log now, its pane in the queue's turn, in spawn order. Where the
+// log cannot be set up and `retry` is set, the agent is kept for its first tool call.
+const follow = async ($: EngineInterface, input: Spawned, retry: boolean) => {
+  // The place in the queue is taken now, in spawn order; the work behind it is detached.
+  let tracked: (found: { agent: Pane; title: string } | undefined) => void = () => {}
+  const found = new Promise<{ agent: Pane; title: string } | undefined>(resolve => {
+    tracked = resolve
+  })
+  placing = placing
+    .then(async () => {
+      const mine = await found
+      if (mine && (await place($, mine.agent))) {
+        waiting.push(mine.agent)
+        // A pane may have finished or closed while this opening was looking: try again at once.
+        kick($)
+      }
+    })
+    .catch(() => undefined)
+  await track($, input).then(tracked, () => {
+    tracked(undefined)
+    if (retry && !ending) pending.set(input.agentId, input)
+  })
+}
+
 // Opens the agent's pane, in the queue's turn. Its terminal calls are given up after
 // OPEN_LIMIT_MS; a full window is not waited for here but by the waiting list. Returns true
 // while the agent is waiting.
@@ -579,22 +610,7 @@ export const register: Register = (on, options) => {
       // The moment of the spawn is taken now, before any wait: a report that comes while this
       // agent's log is being set up must not make that agent's pane a slot for it.
       const input = { agentId: started.agentId, title: e.description || 'subagent', model: started.model, prompt: e.prompt, name: addressee(e.name) || addressee(e.subagentType), spawnedAt: ++clockSeq }
-      // The place in the queue is taken now, in spawn order; the work behind it is detached.
-      let tracked: (found: { agent: Pane; title: string } | undefined) => void = () => {}
-      const found = new Promise<{ agent: Pane; title: string } | undefined>(resolve => {
-        tracked = resolve
-      })
-      placing = placing
-        .then(async () => {
-          const mine = await found
-          if (mine && (await place($, mine.agent))) {
-            waiting.push(mine.agent)
-            // A pane may have finished or closed while this opening was looking: try again at once.
-            kick($)
-          }
-        })
-        .catch(() => undefined)
-      await track($, input).then(tracked, () => tracked(undefined))
+      await follow($, input, true)
     }
 
     return started
@@ -602,6 +618,12 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     const agentId = e.agentId
+    // An agent whose spawn could not be followed is followed from its first call, with this call's $.
+    const late = agentId ? pending.get(agentId) : undefined
+    if (late && agentId) {
+      pending.delete(agentId)
+      await follow($, late, false)
+    }
     const tool = String(e.tool)
     const pane = agentId ? held.get(agentId) : undefined
     // The call's own line is written as it starts; the mod's internal tools are not shown.
@@ -686,6 +708,7 @@ export const register: Register = (on, options) => {
     const report = await next(e)
     const agentId = e.agentId
     const status = e.status
+    pending.delete(agentId)
     const mine = held.get(agentId)
     if (mine) {
       mine.status = status
@@ -748,6 +771,7 @@ export const register: Register = (on, options) => {
     const panes = [...held.values()]
     // Panes not yet opened are not opened: the queue finds nothing held, and nothing waits.
     held.clear()
+    pending.clear()
     waiting.length = 0
     await Promise.all(
       panes.map(async pane => {
