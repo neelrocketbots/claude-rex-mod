@@ -152,6 +152,8 @@ const world = (
   on('agent.spawn', () => ({ model: 'claude-haiku-5-5', agentId: 'a' + ++agents }))
   on('tool.call', async (_: unknown, e: any) => (await seen.answer?.(e)) ?? { result: {} })
   on('agent.report', (_: unknown, e: any) => ({ text: e.text }))
+  on('turn.start', (_: unknown, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
 
   return seen
 }
@@ -1838,4 +1840,107 @@ test('an agent that reports before any call is not taken up later, and leaves no
 
   expect(splits(seen.runs)).toEqual([])
   expect(seen.logs.has(LOG)).toBe(false)
+})
+
+// A turn of the agent's loop ends (a teammate's then goes idle), or one starts (a message woke it).
+const turnEnd = ($: any, agentId: string) =>
+  $.turn.complete({ answer: 'done', durationMs: 1, isAborted: false, turnId: 't', agentId, reason: 'answer' } as never)
+const wake = ($: any, agentId: string, text: string) => $.turn.start({ text, turnId: 't2', agentId } as never)
+const teammate = ($: any) => spawnWith($, { description: 'probe', name: 'probe', isTeammate: true })
+
+test('a teammate that goes idle is marked idle, and its pane closes 20 s later with its files', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  await teammate($)
+  await turnEnd($, 'a1')
+  await clock.advance(0)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('probe\nhaiku-5-5\n\n✓ idle\n')
+  await clock.advance(19000)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+  await clock.advance(1000)
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(seen.logs.has(LOG)).toBe(false)
+})
+
+test('a subagent whose turn ends is not idle: its pane stays until it reports', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  await spawn($, 'one')
+  await turnEnd($, 'a1')
+  await clock.advance(20000)
+  await settle()
+
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
+})
+
+test('a teammate woken before its idle pane closes gets a fresh pane, headed by the message that woke it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  await teammate($)
+  await turnEnd($, 'a1')
+  await clock.advance(5000)
+  await settle()
+  await wake($, 'a1', 'run it again')
+  await clock.advance(0)
+  await settle()
+
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  expect(splits(seen.runs).length).toBe(2)
+  expect(seen.logs.get(LOG)).toBe('probe\nhaiku-5-5\n\n┃ run it again\n')
+  // the fresh pane is working: it does not close on the old pane's timer
+  await clock.advance(30000)
+  expect(closed(seen.runs, 'rex block close block:n2')).toBe(0)
+})
+
+test('a teammate woken after its idle pane closed gets a new pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  await teammate($)
+  await turnEnd($, 'a1')
+  await clock.advance(20000)
+  await settle()
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(1)
+  await wake($, 'a1', 'more')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(2)
+  expect(seen.logs.get(LOG)).toBe('probe\nhaiku-5-5\n\n┃ more\n')
+})
+
+test('a teammate that reported is not woken into a pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  await teammate($)
+  await turnEnd($, 'a1')
+  await report($, 'a1', 'stopped')
+  await clock.advance(20000)
+  await settle()
+  await wake($, 'a1', 'more')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(1)
+})
+
+test('a subagent whose turn starts again is not given a second pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+
+  await spawn($, 'one')
+  await wake($, 'a1', 'go on')
+  await clock.advance(0)
+  await settle()
+
+  expect(splits(seen.runs).length).toBe(1)
+  expect(closed(seen.runs, 'rex block close block:n1')).toBe(0)
 })
