@@ -1511,7 +1511,8 @@ test('a call line waits for its step no longer than 1500 ms', { options: { detai
   await spawn($, 'one')
   seen.stepGate = new Promise<void>(() => {})
 
-  void step($, 'a1')
+  // a step that never ends: the kit abandons it once the file ends, and that rejection is expected
+  void step($, 'a1').catch(() => undefined)
   await settle()
   await call($, { tool: 'Bash', command: 'ls' })
   await clock.advance(1499)
