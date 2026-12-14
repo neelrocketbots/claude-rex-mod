@@ -53,7 +53,7 @@ An input line stays at the bottom of the pane, addressed as `Message @<name>…`
 
 ## When panes close
 
-A pane closes 20 seconds after its subagent reports `completed` or `stopped` (or 20 seconds after it opens, if it opened later), and all remaining panes close when the session ends. A teammate (an agent started with a name in an agent team) sends no report between turns: its pane shows `✓ idle` when a turn ends and closes 20 seconds later, and a message that wakes it opens a fresh pane headed by that message. A pane whose subagent `failed` is never closed by the mod: it stays for you to read and close. Logs live in `~/.cache/claude-subagent-panes/<session id>/` and are removed when the session ends (a failed pane's too).
+A pane closes 20 seconds after its subagent reports `completed` or `stopped` (or 20 seconds after it opens, if it opened later), and all remaining panes close when the session ends. A teammate (an agent started with a name in an agent team) sends no report between turns: its pane shows `✓ idle` when a turn ends and closes 20 seconds later, and a message that wakes it opens a fresh pane headed by that message. A forked skill's subagent (such as the reviewer `/code-review` starts) has no spawn of its own: its pane opens at its first tool call, headed by the skill's name and prompt. A pane whose subagent `failed` is never closed by the mod: it stays for you to read and close. Logs live in `~/.cache/claude-subagent-panes/<session id>/` and are removed when the session ends (a failed pane's too).
 
 ## Off switches and limits
 
