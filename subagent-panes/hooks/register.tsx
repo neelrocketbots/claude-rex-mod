@@ -66,7 +66,14 @@ type Pane = {
   notes: string[]
   // What it was followed from: a teammate woken from idle is followed again from it.
   spawn: Spawned
+  // Messages typed in the pane that the agent has not read yet, oldest first, and how many were typed.
+  queued: Typed[]
+  typed: number
 }
+
+// A message typed in the pane, from its send until the agent reads it. `shown`: its lines are in
+// the log; `read`: the agent read it before they were.
+type Typed = { id: string; text: string; shown?: boolean; read?: boolean }
 
 // The tool calls between two sentences, shown as one growing line: parts in order of first use.
 type Group = { id: string; parts: Map<string, { name: string; n: number }>; failed: number }
@@ -305,6 +312,30 @@ const tokens = async ($: EngineInterface, panes: Pane[], finished = false) => {
   }
 }
 
+// The line under a typed message: replaced, as a group line is, when the agent reads it.
+const QUEUED = '  (queued)'
+const READ = '  (read)'
+const UNREAD = '  (not read: the subagent finished first)'
+
+// A row handing the agent what was sent to it while it worked: each typed message its text
+// holds, oldest first and once per occurrence, is read from here on.
+const took = ($: EngineInterface, agentId: string, text: string) => {
+  const pane = held.get(agentId)
+  if (!pane || pane.queued.length === 0) return
+  let rest = text
+  for (const typed of [...pane.queued]) {
+    const at = rest.indexOf(typed.text)
+    if (at < 0) continue
+    rest = rest.slice(0, at) + rest.slice(at + typed.text.length)
+    pane.queued.splice(pane.queued.indexOf(typed), 1)
+    // In the agent's chain, behind the lines of the message itself.
+    later(agentId, async () => {
+      if (typed.shown) await mark($, pane, GROUP + typed.id + ' ', READ)
+      else typed.read = true
+    })
+  }
+}
+
 // What the agent has said since the last read: each new assistant text, as plain lines.
 // Tool calls (the arrow lines cover them), user and tool-result rows, and thinking are left out.
 const pull = async ($: EngineInterface, agentId: string) => {
@@ -371,8 +402,24 @@ const poll = async ($: EngineInterface) => {
           await append($, agentId, '\n> ' + typed + '\n  (not delivered: the subagent had finished)')
           continue
         }
+        // Delivered means queued for the agent, not read: the message waits from before the send,
+        // so a read that comes at once is not missed, and its line says which of the two it is.
+        const entry: Typed = { id: 'm' + ++pane.typed, text: typed.trim() }
+        pane.queued.push(entry)
         const sent = await within($, SEND_LIMIT_MS, $.session.send({ to: { agentId }, text: typed }).catch(() => undefined))
-        await append($, agentId, '\n> ' + typed + (sent?.isDelivered ? '' : '\n  (not delivered)'))
+        if (!sent?.isDelivered) {
+          const at = pane.queued.indexOf(entry)
+          if (at >= 0) pane.queued.splice(at, 1)
+          await append($, agentId, '\n> ' + typed + '\n  (not delivered)')
+          continue
+        }
+        await enqueue(agentId, async () => {
+          await append($, agentId, '\n> ' + typed)
+          // The calls after it are a new group, under it.
+          pane.group = undefined
+          entry.shown = true
+          await mark($, pane, GROUP + entry.id + ' ', entry.read ? READ : QUEUED)
+        })
       }
     }
   } catch {
@@ -424,7 +471,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
-    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after, notes,
+    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after, notes, queued: [], typed: 0,
   }
   held.set(input.agentId, agent)
   try {
@@ -793,6 +840,8 @@ export const register: Register = (on, options) => {
       // The last thing it said, so the report below is not shown a second time.
       await pull($, agentId).catch(() => undefined)
       await tokens($, [pane], true).catch(() => undefined)
+      // What it never read says so, in place of its (queued).
+      for (const typed of pane.queued.splice(0)) if (typed.shown) await mark($, pane, GROUP + typed.id + ' ', UNREAD)
       const same = pane.lastText !== '' && pane.lastText === String(e.text ?? '').trim()
       await append($, agentId, '\n' + (status === 'failed' ? '✗ ' : '✓ ') + status + (same ? '' : '\n\n' + clip(String(e.text ?? ''))))
       // Left open long enough to read, then closed (a pane not yet open starts the 20 s when it opens).
@@ -802,6 +851,22 @@ export const register: Register = (on, options) => {
     })
 
     return report
+  })
+
+  // A message typed in a pane is read when the engine stores the row that hands it to the agent
+  // (a queued_command attachment, or a delivery): never the queue's own record of it.
+  on('session.append', async ($, e, next) => {
+    const stored = await next(e)
+    try {
+      const agentId = e.agentId
+      if (!off && agentId && e.door !== 'queue' && (e.door === 'delivery' || e.message.name === 'queued_command') && held.get(agentId)?.queued.length) {
+        took($, agentId, e.message.content.map(block => (block.type === 'text' ? block.text : '')).join('\n'))
+      }
+    } catch {
+      // The row is stored whatever the pane makes of it.
+    }
+
+    return stored
   })
 
   // A teammate's turn ends with it idle until a message wakes it (it sends no report then):
