@@ -53,7 +53,7 @@ Set `detail` to `full` to list each tool call with the start of its result.
 
 ## Typing into a pane
 
-The input line at the bottom sends what you type to the subagent as a message. It shows as `> ...`, with `(not delivered)` under it if it did not arrive. The input locks once the subagent reports.
+The input line at the bottom sends what you type to the subagent as a message. It shows as `> ...` with `(queued)` under it, which turns into `(read)` when the subagent takes the message in, between two of its steps. `(not delivered)` means it did not arrive, and `(not read: the subagent finished first)` that it arrived too late. The input locks once the subagent reports.
 
 Typing needs `perl`; without it the pane only follows the log.
 
@@ -83,7 +83,7 @@ When a pane does not open, the reason is in `~/.cache/claude-subagent-panes/<ses
 
 ## Development
 
-`bash scripts/check.sh` validates and tests the mod (CI runs it on macOS).
+`bash scripts/check.sh` validates and tests the mod and its viewer (CI runs it on macOS).
 
 ## Licence
 

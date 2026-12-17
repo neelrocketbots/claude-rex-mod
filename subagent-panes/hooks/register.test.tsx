@@ -575,7 +575,7 @@ test('a line typed in a pane is sent once to that subagent and shown once as > .
   await clock.advance(1000)
 
   expect(seen.sent).toEqual([{ to: 'a2', text: 'stop after this file' }])
-  expect(seen.logs.get(DIR + 'a2.log')).toBe('two\nhaiku-5-5\n\n> stop after this file\n')
+  expect(seen.logs.get(DIR + 'a2.log')).toBe('two\nhaiku-5-5\n\n> stop after this file\n\x01m1   (queued)\n')
   expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n')
   seen.inboxes.set(DIR + 'a2.in', 'stop after this file\nthen the next\n')
   await clock.advance(1000)
@@ -606,6 +606,46 @@ test('a line typed after the subagent reported sends nothing and says so in the 
 
   expect(seen.sent).toEqual([])
   expect(seen.logs.get(LOG)).toContain('> one more thing\n  (not delivered: the subagent had finished)')
+})
+
+// The row the engine stores when it hands a subagent what was sent to it while it worked.
+const handed = ($: any, agentId: string, text: string, door = 'attachment') =>
+  $.session.append({
+    agentId, door, uuid: 'row-' + text, origin: { kind: 'coordinator', plugin: 'subagent-panes' },
+    message: { type: 'attachment', name: 'queued_command', role: 'user', isMeta: true, content: [{ type: 'text', text: 'The coordinator sent a message while you were working:\n' + text + '\n\nAddress this.' }] },
+  } as never)
+
+test('a typed message is queued until the subagent reads it, then read', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.inboxes.set(INBOX, 'stop after this file\nand then rest\n')
+  await clock.advance(1000)
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n> stop after this file\n\x01m1   (queued)\n\n> and then rest\n\x01m2   (queued)\n')
+
+  // the queue's own record of a message is not the subagent reading it
+  await handed($, 'a1', 'stop after this file', 'queue')
+  await settle()
+  expect(seen.logs.get(LOG)).not.toContain('(read)')
+
+  await handed($, 'a1', 'stop after this file')
+  await settle()
+  expect(seen.logs.get(LOG)).toContain('\x01m2   (queued)\n\x01m1   (read)\n')
+  expect(seen.logs.get(LOG)).not.toContain('\x01m2   (read)')
+})
+
+test('a typed message the subagent never read says so when it finishes', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+
+  seen.inboxes.set(INBOX, 'too late\n')
+  await clock.advance(1000)
+  await report($, 'a1', 'completed', 'done')
+  await settle()
+
+  expect(seen.logs.get(LOG)).toContain('\x01m1   (queued)\n\x01m1   (not read: the subagent finished first)\n\n✓ completed')
 })
 
 test('a message the engine does not deliver is reported in the pane', async ($, on) => {
@@ -799,7 +839,7 @@ test('a log line is cut at 240 characters', { options: { detail: 'full' } }, asy
   seen.inboxes.set(INBOX, 'q'.repeat(400) + '\n')
   await clock.advance(1000)
 
-  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('> ' + 'q'.repeat(237) + '…')
+  expect((seen.logs.get(LOG) as string).split('\n').at(-3)).toBe('> ' + 'q'.repeat(237) + '…')
 })
 
 const call = ($: any, input: Record<string, unknown>) => $.tool.call({ agentId: 'a1', ...input } as never)
@@ -1051,7 +1091,7 @@ test('a log line is cut on a whole character', { options: { detail: 'full' } }, 
   seen.inboxes.set(INBOX, '😀'.repeat(300) + '\n')
   await clock.advance(1000)
 
-  expect((seen.logs.get(LOG) as string).split('\n').at(-2)).toBe('> ' + '😀'.repeat(237) + '…')
+  expect((seen.logs.get(LOG) as string).split('\n').at(-3)).toBe('> ' + '😀'.repeat(237) + '…')
 })
 
 const move = (runs: string[][]) => runs.filter(argv => argv[0] === 'rex' && argv[2] === 'move').map(argv => argv.slice(3).join(' '))
