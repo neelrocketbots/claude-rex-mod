@@ -471,7 +471,7 @@ const poll = async ($: EngineInterface) => {
         if (typed.trim() === '') continue
         // Only the pane's own image files count, each named by the mark the line still carries.
         const images = files
-          .map(path => ({ path, n: new RegExp('^' + escape(pane.inbox.slice(0, -3)) + '\\.img(\\d+)\\.png$').exec(path)?.[1] }))
+          .map(path => ({ path, n: new RegExp('^' + escape(pane.inbox.slice(0, -3)) + '\\.img(\\d+)\\.(?:png|jpe?g|gif|webp)$').exec(path)?.[1] }))
           .filter(image => image.n !== undefined && typed.includes('[Image #' + image.n + ']'))
         pane.images.push(...images.map(image => image.path))
         if (pane.status !== undefined) {

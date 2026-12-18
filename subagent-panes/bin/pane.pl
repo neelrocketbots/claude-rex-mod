@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # Pane view for one subagent: follows LOG in a scrolling area and keeps an
 # input line at the bottom; a line you enter is appended to INBOX.
-use strict; use warnings; use Encode qw(decode encode);
+use strict; use warnings; use Encode qw(decode encode); use File::Copy (); use MIME::Base64 ();
 my ($log, $inbox) = @ARGV;
 die "usage: pane.pl LOG INBOX\n" unless defined $inbox;
 $| = 1; binmode(STDOUT); binmode(STDIN);
@@ -18,12 +18,21 @@ my ($where, $foot) = ('', 0);   # the footer under the input line (directory, br
 my (%below, $sending);   # rows shown under each one-row group line still on screen; a typed message not yet in the log
 # Images pasted with Ctrl+V and not sent yet, by number (each a file beside the inbox), how many were pasted, and a word about the last paste.
 my %img; my ($imgn, $hint) = (0, '');
+# Thumbnails under a sent line that names images: drawn where the terminal takes the kitty graphics protocol (Rex, kitty, Ghostty),
+# not under tmux. They are text (the protocol's Unicode placeholders), so they stay with their lines in the scrollback; $gfx 1
+# places them on the screen instead, where they are lost once scrolled away. SUBAGENT_PANES_IMAGES=on, placed or off decides instead.
+# %thumb: each image's PNG (base64), width and height, or 0; @made: the files made for it.
+my $gfx = (!defined $ENV{TMUX} and ((($ENV{TERM_PROGRAM} // '') =~ /^(?:rex|ghostty)$/i) or defined $ENV{KITTY_WINDOW_ID} or ($ENV{TERM} // '') =~ /kitty/)) ? 2 : 0;
+$gfx = { on => 2, placed => 1, off => 0 }->{$ENV{SUBAGENT_PANES_IMAGES}} if ($ENV{SUBAGENT_PANES_IMAGES} // '') =~ /^(?:on|placed|off)$/;
+my (%thumb, @made);
+# The marks that number a placeholder's row (kitty's rowcolumn-diacritics, the first of them).
+my @dia = (0x305, 0x30d, 0x30e, 0x310, 0x312, 0x33d, 0x33e, 0x33f, 0x346, 0x34a, 0x34b, 0x34c);
 $SIG{WINCH} = sub { $resized = 1 };
 # What is drawn is gathered and written once a pass, as one synchronized update: the terminal never shows a row half drawn.
 my ($o, $lastin) = ('', '');
 sub out { $o .= $_[0] }
 sub flush { return if $o eq ''; print $tiny ? $o : "\e[?2026h$o\e[?2026l"; $o = '' }
-sub leave { unlink values %img; flush(); print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
+sub leave { unlink values %img, @made; out("\e_Ga=d,d=A,q=2\e\\") if $gfx; flush(); print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
 $SIG{TERM} = $SIG{HUP} = \&leave;
 
 sub size { my $s = `stty size 2>/dev/null`; ($R, $C) = ($1, $2) if $s =~ /(\d+)\s+(\d+)/; $tiny = $R < 6 ? 1 : 0; $R = 6 if $R < 6; $C = 20 if $C < 20; $foot = ($tiny or $where eq '') ? 0 : $R >= 9 ? 2 : 1; $H = $R - 2 - ($tiny ? 0 : 1) - $foot }
@@ -84,7 +93,7 @@ sub input {
   $lastin = $rule . $line . $ft;
   out("\e[" . ($ir - 1) . ";1H$rule" . ($foot == 2 ? "\e[" . ($R - 1) . ";1H$rule" : '') . ($foot ? "\e[$R;1H\e[2K  $ft" : '') . "\e[$ir;1H\e[2K$line");
 }
-sub frame { size(); out("\e[r\e[H\e[2J\e[3J" . ($tiny ? '' : "\e[1;" . $H . "r")); ($used, $n, $res) = (0, 0, 0); ($last, $lastg, $lastin) = ('', undef, ''); %below = (); replay($_) for @seen; input() }
+sub frame { size(); out(($gfx ? "\e_Ga=d,d=A,q=2\e\\" : '') . "\e[r\e[H\e[2J\e[3J" . ($tiny ? '' : "\e[1;" . $H . "r")); ($used, $n, $res) = (0, 0, 0); ($last, $lastg, $lastin) = ('', undef, ''); %below = (); replay($_) for @seen; input() }
 # A group line: dim, with a failure count in red.
 sub gpaint { my ($l) = @_; $res = 0; return "\e[2m$1\e[0m\e[31m$2\e[0m" if $l =~ /^(.*?)( \xc2\xb7 \d+ failed)$/; return "\e[33m$l\e[0m" if $l eq '  (queued)'; "\e[2m$l\e[0m" }
 sub paint {
@@ -105,13 +114,13 @@ sub paint {
   return $l;
 }
 sub show {
-  my ($l, $gid) = @_;
+  my ($l, $gid, $raw) = @_;   # $raw: what to write for the line, as it is (a thumbnail's row)
   # The mod strips these already; a second guard before paint adds its own colours.
   $l =~ s/\e[\]P_^X][^\a\e\n]*(?:\a|\e\\)?//g; $l =~ s/\e\[[0-?]*[ -\/]*[@-~]?//g; $l =~ s/\e[ -\/]*[0-~]?//g;
   { my $u = decode('UTF-8', $l, sub { '' }); $u =~ s/[\x{80}-\x{9f}]//g; $l = encode('UTF-8', $u) } $l =~ s/[\x00-\x08\x0b-\x1f\x7f]//g;
   my $w = cols(decode('UTF-8', $l, Encode::FB_DEFAULT)); my $need = $w ? int(($w - 1) / $C) + 1 : 1;
   $sending = 0 if $l =~ /^> /;
-  my $out = defined $gid ? gpaint($l) : paint($l);
+  my $out = defined $raw ? $raw : defined $gid ? gpaint($l) : paint($l);
   ($lastg, $lastneed) = ($gid, $need);
   for (keys %below) { $below{$_} += $need; delete $below{$_} if $below{$_} >= $H }
   if (defined $gid) { if ($need == 1) { $below{$gid} = 0 } else { delete $below{$gid} } }
@@ -119,6 +128,60 @@ sub show {
   # Below the last line while there is room; a line too long for what is left scrolls the area as it wraps.
   if ($used < $H) { out("\e[" . ($used + 1) . ";1H$out"); $used += $need; $used = $H if $used > $H }
   else { out("\e[" . $H . ";1H\n$out") }
+}
+# An image as a PNG no larger than $max pixels a side: on a Mac one made from it (whatever its kind), elsewhere the image
+# itself when it is a PNG of a size to send. Answers its base64, width and height, or 0.
+sub png {
+  my ($k, $kind, $max, $limit) = @_;
+  return $thumb{"$k $kind"} if exists $thumb{"$k $kind"};
+  $thumb{"$k $kind"} = 0;
+  return 0 unless $inbox =~ /^(.*)\.in$/s;
+  my $base = $1;
+  my ($src) = grep { -f } map { "$base.img$k.$_" } qw(png jpg jpeg gif webp);
+  return 0 unless defined $src;
+  my $png = $src;
+  if ($^O eq 'darwin') {
+    $png = "$base.img$k.$kind.png"; push @made, $png;
+    system('/bin/sh', '-c', '/usr/bin/sips -Z "$3" -s format png "$1" --out "$2" >/dev/null 2>&1', 'sh', $src, $png, $max) unless -s $png;
+  }
+  return 0 unless $png =~ /\.png$/ and -s $png and -s _ <= $limit and open(my $f, '<', $png);
+  binmode $f; my $d = do { local $/; <$f> }; close $f;
+  return 0 unless defined $d and length $d > 24 and substr($d, 0, 8) eq "\x89PNG\r\n\x1a\n";
+  my ($w, $h) = unpack('NN', substr($d, 16, 8));
+  return 0 unless $w and $h;
+  $thumb{"$k $kind"} = [MIME::Base64::encode_base64($d, ''), $w, $h];
+}
+# The columns and rows a picture takes within a box, a cell being taken as twice as tall as wide.
+sub fit {
+  my ($t, $maxc, $maxr) = @_;
+  my $r = $maxr; my $c = int($r * 2 * $t->[1] / $t->[2] + 0.5) || 1;
+  if ($c > $maxc) { $c = $maxc; $r = int($c * $t->[2] / $t->[1] / 2 + 0.5) || 1 }
+  ($c, $r);
+}
+# A picture's data in the kitty graphics protocol, under the keys given: sent in pieces, and never answered (q=2).
+sub gsend {
+  my ($t, $keys) = @_;
+  my ($b, $first, $seq) = ($t->[0], 1, '');
+  while (length $b) { my $part = substr($b, 0, 4096, ''); $seq .= "\e_G" . ($first ? "$keys,f=100,q=2," : '') . 'm=' . (length $b ? 1 : 0) . ";$part\e\\"; $first = 0 }
+  $seq;
+}
+# Under a sent line, a thumbnail for each image it names. As text: the picture is sent under the image's number, and rows of
+# the placeholder character in that number's colour show it, so it scrolls and stays with its lines. Placed: blank rows are
+# taken as lines are, and the picture is put on them.
+sub thumbs {
+  my ($l) = @_;
+  return if $tiny or !$gfx or $H < 6;
+  my %done;
+  for my $k ($l =~ /\[Image #(\d+)\]/g) {
+    next if $done{$k}++ or $k < 1 or $k > 255;
+    my $t = png($k, 'thumb', 320, 1_500_000) or next;
+    my ($c, $r) = fit($t, $C - 4, $H >= 12 ? 6 : 3);
+    if ($gfx == 2) {
+      out(gsend($t, "a=T,U=1,i=$k,c=$c,r=$r"));
+      for my $i (0 .. $r - 1) { show('', undef, "  \e[38;5;" . $k . 'm' . encode('UTF-8', chr(0x10EEEE) . chr($dia[$i]) . chr($dia[0]) . (chr(0x10EEEE) x ($c - 1))) . "\e[39m") }
+    }
+    else { show('') for 1 .. $r; out("\e7\e[" . ($used - $r + 1) . ";3H" . gsend($t, "a=T,C=1,c=$c,r=$r") . "\e8") }
+  }
 }
 # The task block: each line wrapped at the pane width behind a bar, the block cut to 8 display rows.
 sub wrap {
@@ -143,7 +206,7 @@ sub block {
   show($_) for @rows;
 }
 # A saved line: a group line (marker, id, space, text) or a plain one.
-sub replay { my ($e) = @_; if (ref $e) { block(@$e) } elsif ($e =~ /^\x01(\S+) (.*)$/s) { show($2, $1) } else { show($e) } }
+sub replay { my ($e) = @_; if (ref $e) { block(@$e) } elsif ($e =~ /^\x01(\S+) (.*)$/s) { show($2, $1) } else { show($e); thumbs($e) if $e =~ /^> / } }
 # A group line: replaces the last line with its id, in place when that is the last one shown.
 sub group {
   my ($id, $text) = @_;
@@ -184,7 +247,7 @@ sub pull {
       next
     }
     if ($ln =~ /^\x01(\S+) (.*)$/s) { group($1, $2); next }
-    push @seen, $ln; shift @seen if @seen > 2000; show($ln);
+    push @seen, $ln; shift @seen if @seen > 2000; show($ln); thumbs($ln) if $ln =~ /^> /;
   }
   $flush->();
   return $got;
@@ -215,6 +278,25 @@ sub paste {
   if (clip($path)) { $imgn++; chmod 0600, $path; $img{$imgn} = $path; $buf .= ($buf =~ /(?:^|\s)$/ ? '' : ' ') . "[Image #$imgn] " }
   else { $hint = 'no image on the clipboard' }
 }
+# An image file's path in the line (what a terminal pastes for a copied or dropped image) becomes a mark as well: the
+# file is copied beside the inbox, so it is there for as long as the pane is, whatever becomes of the original.
+sub mark {
+  my ($raw, $base) = @_;
+  my $p = $raw;
+  if ($p =~ /^'(.*)'$/s or $p =~ /^"(.*)"$/s) { $p = $1 } else { $p =~ s/\\(.)/$1/g }
+  $p =~ s/^~\//$ENV{HOME}\// if defined $ENV{HOME};
+  return $raw unless $p =~ m{^/} and $p =~ /\.(png|jpe?g|gif|webp)$/i;
+  my $to = "$base.img" . ($imgn + 1) . '.' . lc $1;
+  return $raw unless -f $p and -s _ and -s _ <= 20 * 1024 * 1024 and File::Copy::copy($p, $to);
+  $imgn++; chmod 0600, $to; $img{$imgn} = $to;
+  "[Image #$imgn]";
+}
+sub marks {
+  return unless $state eq 'live' and $inbox =~ /^(.*)\.in$/s;
+  my $base = $1;
+  $buf =~ s{(?<!\S)('[^']+'|"[^"]+"|(?:\\.|[^\s\\'"])+)(?!\S)}{mark($1, $base)}ge;
+  $buf .= ' ' if $buf =~ /\[Image #\d+\]$/;
+}
 sub key {
   my ($bytes) = @_;
   $hint = '';
@@ -222,6 +304,7 @@ sub key {
     if ($bytes =~ s/^\e\[[0-9;?]*[ -\/]*[@-~]// or $bytes =~ s/^\eO.// or $bytes =~ s/^\e//) { next }
     my $c = substr($bytes, 0, 1, ''); my $o = ord($c);
     if ($c eq "\r" or $c eq "\n") {
+      marks();
       (my $t = $buf) =~ s/^\s+|\s+$//g; $buf = '';
       # The images still named in the line go with it (a unit separator before each path); the others are dropped.
       my $with = '';
@@ -236,6 +319,7 @@ sub key {
     elsif ($o == 0x09) { $buf .= ' ' }
     elsif ($o >= 0x20) { $buf .= $c if $state eq 'live' and $o != 0x7f }
   }
+  marks();
 }
 while (1) {
   if ($resized) { $resized = 0; frame() }
