@@ -85,6 +85,8 @@ When a pane does not open, the reason is in `~/.cache/claude-subagent-panes/<ses
 
 `bash scripts/check.sh` validates and tests the mod and its viewer (CI runs it on macOS).
 
+Releases are cut by Release Please: it keeps a `chore: release X.Y.Z` pull request open with the next version and changelog, worked out from the `fix:` and `feat:` titles merged since the last release. Merging it tags and publishes the release.
+
 ## Licence
 
 Apache-2.0, see `LICENSE`.
