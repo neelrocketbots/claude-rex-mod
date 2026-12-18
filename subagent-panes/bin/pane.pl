@@ -14,7 +14,7 @@ my $ask = $name ne '' ? "Message \@$name\xe2\x80\xa6" : 'message this subagent';
 my ($t0, $tend, $tok, $tick, $last) = (undef, undef, 0, 0, '');   # status row: first seen, finished at, tokens, last drawn second, last status text
 my ($buf, $state, $resized, $used, $n, $res) = ('', 'live', 1, 0, 0, 0);   # state: live | done | gone
 my ($fh, $part, @seen) = (undef, '');
-my ($where, $foot) = ('', 0);   # the footer under the input line (branch, changes, directory), and its row once there is one
+my ($where, $foot) = ('', 0);   # the footer under the input line (directory, branch, changes), and its rows once there is one: itself, and a rule above it where the pane has the height
 my (%below, $sending);   # rows shown under each one-row group line still on screen; a typed message not yet in the log
 $SIG{WINCH} = sub { $resized = 1 };
 # What is drawn is gathered and written once a pass, as one synchronized update: the terminal never shows a row half drawn.
@@ -24,7 +24,7 @@ sub flush { return if $o eq ''; print $tiny ? $o : "\e[?2026h$o\e[?2026l"; $o = 
 sub leave { flush(); print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
 $SIG{TERM} = $SIG{HUP} = \&leave;
 
-sub size { my $s = `stty size 2>/dev/null`; ($R, $C) = ($1, $2) if $s =~ /(\d+)\s+(\d+)/; $tiny = $R < 6 ? 1 : 0; $R = 6 if $R < 6; $C = 20 if $C < 20; $foot = (!$tiny and $where ne '') ? 1 : 0; $H = $R - 2 - ($tiny ? 0 : 1) - $foot }
+sub size { my $s = `stty size 2>/dev/null`; ($R, $C) = ($1, $2) if $s =~ /(\d+)\s+(\d+)/; $tiny = $R < 6 ? 1 : 0; $R = 6 if $R < 6; $C = 20 if $C < 20; $foot = ($tiny or $where eq '') ? 0 : $R >= 9 ? 2 : 1; $H = $R - 2 - ($tiny ? 0 : 1) - $foot }
 sub dur { my $s = int($_[0]); $s < 60 ? "${s}s" : $s < 3600 ? sprintf('%dm %02ds', $s / 60, $s % 60) : sprintf('%dh %02dm', $s / 3600, ($s % 3600) / 60) }
 sub tokfmt { my $n = $_[0]; $n >= 1e6 ? sprintf('%.1fM', $n / 1e6) : $n >= 1000 ? sprintf('%.1fk', $n / 1000) : $n }
 # The row above the rule: how long the subagent has run and its tokens; dim once it has finished.
@@ -52,9 +52,9 @@ sub cols {
   $w
 }
 # The footer, in a statusline's colours: the directory cyan, the branch sign pink and its name green, changes yellow,
-# commits ahead green and behind red. Too wide for the pane, the directory loses its start; the branch is cut last.
+# commits ahead green and behind red, indented to the input's text. Too wide for the pane, the directory loses its start; the branch is cut last.
 sub foot {
-  my $u = decode('UTF-8', $where, Encode::FB_DEFAULT); my $max = $C - 1;
+  my $u = decode('UTF-8', $where, Encode::FB_DEFAULT); my $max = $C - 3;
   my ($dir, $git) = $u =~ /^(.*?)\s*(\x{2387} .*)$/s ? ($1, $2) : ($u, '');
   if (cols($git) > $max) { $dir = ''; chop $git while $git ne '' and cols($git) > $max - 1; $git .= "\x{2026}" }
   my $room = $max - cols($git) - ($git ne '' ? 2 : 0);
@@ -62,7 +62,9 @@ sub foot {
   my ($i, @g) = (0);
   for my $t (split / /, $git) {
     my $c = $i == 0 ? '95' : $i == 1 ? '32' : $t =~ /^\x{b1}/ ? '33' : $t =~ /^\x{2191}/ ? '32' : $t =~ /^\x{2193}/ ? '31' : '2';
-    push @g, "\e[" . $c . "m" . encode('UTF-8', $t) . "\e[0m"; $i++;
+    my $p = "\e[" . $c . "m" . encode('UTF-8', $t) . "\e[0m";
+    # The sign sits against the branch name, as in Claude Code's statusline.
+    if ($i == 1) { $g[0] .= $p } else { push @g, $p } $i++;
   }
   join('  ', grep { $_ ne '' } ($dir ne '' ? "\e[36m" . encode('UTF-8', $dir) . "\e[0m" : ''), join(' ', @g));
 }
@@ -78,7 +80,7 @@ sub input {
   # Drawn again only when it has changed.
   return if $lastin eq $rule . $line . $ft;
   $lastin = $rule . $line . $ft;
-  out("\e[" . ($ir - 1) . ";1H$rule" . ($foot ? "\e[$R;1H\e[2K$ft" : '') . "\e[$ir;1H\e[2K$line");
+  out("\e[" . ($ir - 1) . ";1H$rule" . ($foot == 2 ? "\e[" . ($R - 1) . ";1H$rule" : '') . ($foot ? "\e[$R;1H\e[2K  $ft" : '') . "\e[$ir;1H\e[2K$line");
 }
 sub frame { size(); out("\e[r\e[H\e[2J\e[3J" . ($tiny ? '' : "\e[1;" . $H . "r")); ($used, $n, $res) = (0, 0, 0); ($last, $lastg, $lastin) = ('', undef, ''); %below = (); replay($_) for @seen; input() }
 # A group line: dim, with a failure count in red.
