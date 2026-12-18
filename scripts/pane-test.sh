@@ -42,6 +42,7 @@ sleep 2.6
 pkill -TERM -P $pid 2>/dev/null; sleep 0.3; kill $pid 2>/dev/null; wait 2>/dev/null
 want=$(printf '[Image #2] look [Image #3] /no/such.png\037%s/a.img2.png\037%s/a.img3.jpg' "$tmp" "$tmp")
 [ "$(cat "$tmp/a.in" 2>/dev/null)" = "$want" ] && [ -s "$tmp/a.img2.png" ] && [ ! -e "$tmp/a.img1.png" ] && [ "$(cat "$tmp/a.img3.jpg" 2>/dev/null)" = JPG ] && [ -s "$tmp/my shots/pic.JPG" ] || { echo "pane: FAILED (a pasted image was not sent with its line)"; exit 1; }
-# A sent line that names an image has its thumbnail under it, in the kitty graphics protocol.
-grep -q '_Ga=T,f=100,q=2,C=1,c=6,r=3,m=0;iVBOR' "$tmp/out2" || { echo "pane: FAILED (no thumbnail under a line that names an image)"; exit 1; }
+# A sent line that names an image has its thumbnail under it, in the kitty graphics protocol: sent under the image's
+# number, and shown by rows of the placeholder character in that number's colour.
+grep -q '_Ga=T,U=1,i=7,c=6,r=3,f=100,q=2,m=0;iVBOR' "$tmp/out2" && [ "$(perl -0777 -ne 'my $n = () = /\e\[38;5;7m\xf4\x8e\xbb\xae/g; print $n' "$tmp/out2")" -ge 3 ] || { echo "pane: FAILED (no thumbnail under a line that names an image)"; exit 1; }
 echo "pane: ok"
