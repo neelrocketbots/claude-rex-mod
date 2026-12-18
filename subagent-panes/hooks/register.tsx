@@ -69,6 +69,8 @@ type Pane = {
   // Messages typed in the pane that the agent has not read yet, oldest first, and how many were typed.
   queued: Typed[]
   typed: number
+  // The footer last sent to the viewer (branch, changes, directory); undefined until the first.
+  where?: string
 }
 
 // A message typed in the pane, from its send until the agent reads it. `shown`: its lines are in
@@ -312,6 +314,68 @@ const tokens = async ($: EngineInterface, panes: Pane[], finished = false) => {
   }
 }
 
+// How many polls pass between two looks at each agent's directory.
+const WHERE_EVERY = 5
+let whereTick = 0
+let locating = false
+
+const tilde = (path: string, home: string) => (home.length > 1 && path === home ? '~' : home.length > 1 && path.startsWith(home + '/') ? '~' + path.slice(home.length) : path)
+
+// The pane's footer, as a statusline would have it: the directory, then the branch (a detached
+// head's short hash), how many paths changed and the commits ahead and behind. The viewer colours
+// it and cuts the directory first in a narrow pane. A directory under the session's is written
+// from it (a worktree's).
+export const whereText = (cwd: string, status: string, dirs: { root: string; home: string }) => {
+  let branch = ''
+  let oid = ''
+  let ahead = 0
+  let behind = 0
+  let changed = 0
+  for (const row of status.split('\n')) {
+    if (row.startsWith('# branch.head ')) branch = row.slice(14).trim()
+    else if (row.startsWith('# branch.oid ')) oid = row.slice(13).trim()
+    else if (row.startsWith('# branch.ab ')) {
+      const ab = /\+(\d+) -(\d+)/.exec(row)
+      ahead = Number(ab?.[1]) || 0
+      behind = Number(ab?.[2]) || 0
+    } else if (row !== '' && !row.startsWith('#')) changed++
+  }
+  if (branch === '(detached)') branch = oid.slice(0, 7)
+  const git = branch ? ['⎇ ' + branch, changed ? '±' + changed : '', ahead ? '↑' + ahead : '', behind ? '↓' + behind : ''].filter(part => part !== '').join(' ') : ''
+  const dir = dirs.root.length > 1 && cwd.startsWith(dirs.root + '/') ? cwd.slice(dirs.root.length + 1) : tilde(cwd, dirs.home)
+
+  return [oneLine(dir), oneLine(git)].filter(part => part !== '').join('  ')
+}
+
+// Where each running agent works, sent to its viewer when it has changed: at once for a new
+// agent, then every few polls. Detached from the poll, so a slow git holds up no typed message.
+const locate = async ($: EngineInterface) => {
+  if (locating) return
+  const due = whereTick++ % WHERE_EVERY === 0
+  const todo = [...held.values()].filter(pane => pane.status === undefined && (due || pane.where === undefined))
+  if (todo.length === 0) return
+  locating = true
+  try {
+    const agents = await $.agent.list().catch(() => [])
+    await Promise.all(
+      todo.map(async pane => {
+        const cwd = agents.find(agent => agent.id === pane.id)?.cwd || pane.root
+        if (!cwd) return
+        // No optional locks: the look must never be in the way of the agent's own git.
+        const ran = await $.process.run(['git', '--no-optional-locks', '-C', cwd, 'status', '--porcelain=v2', '--branch'], LIMIT).catch(() => undefined)
+        // A look that did not answer keeps what is shown.
+        if (!ran && pane.where !== undefined) return
+        const text = whereText(cwd, ran?.exitCode === 0 ? ran.stdout : '', pane)
+        if (text === pane.where || held.get(pane.id) !== pane) return
+        pane.where = text
+        if (text) await write($, pane, STATUS + 'where ' + cap(text) + '\n')
+      }),
+    )
+  } finally {
+    locating = false
+  }
+}
+
 // The line under a typed message: replaced, as a group line is, when the agent reads it.
 const QUEUED = '  (queued)'
 const READ = '  (read)'
@@ -383,6 +447,7 @@ const within = async <T,>($: EngineInterface, ms: number, wait: Promise<T>): Pro
 // One pass over every open pane's inbox: new lines go to the subagent, and each is echoed
 // into the pane as "you: ...", or answered there when it cannot be delivered.
 const poll = async ($: EngineInterface) => {
+  void locate($).catch(() => undefined)
   if (busy) return
   busy = true
   try {
