@@ -30,8 +30,10 @@ loose=$(perl -0777 -ne 's/\e\[\?2026h.*?\e\[\?2026l//gs; s/\e\[r\e\[\d+;1H\e\[2K
 [ "$loose" = 0 ] || { echo "pane: FAILED ($loose bytes drawn outside a synchronized update)"; exit 1; }
 # Ctrl+V: the clipboard's image (a stand-in command's here) is saved beside the inbox, marked in the line and sent with it;
 # one whose mark was deleted again is dropped. An image file's path in the line is marked and copied the same way.
-: > "$tmp/log2"; printf 'printf PNG > "$1"\n' > "$tmp/clip.sh"; mkdir "$tmp/my shots"; printf JPG > "$tmp/my shots/pic.JPG"
-cmd="stty cols 45 rows 14; SUBAGENT_PANES_PASTE='sh $tmp/clip.sh' exec perl subagent-panes/bin/pane.pl $tmp/log2 $tmp/a.in tester"
+printf 'Shots\nhaiku-5-5\n\n> [Image #7] see\n' > "$tmp/log2"
+perl -MMIME::Base64 -e 'print decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")' > "$tmp/a.img7.png"
+printf 'printf PNG > "$1"\n' > "$tmp/clip.sh"; mkdir "$tmp/my shots"; printf JPG > "$tmp/my shots/pic.JPG"
+cmd="stty cols 45 rows 14; SUBAGENT_PANES_IMAGES=on SUBAGENT_PANES_PASTE='sh $tmp/clip.sh' exec perl subagent-panes/bin/pane.pl $tmp/log2 $tmp/a.in tester"
 feed() { sleep 0.8; printf '\026'; sleep 0.3; printf '\177\026'; sleep 0.3; printf 'look %s/my\\ shots/pic.JPG /no/such.png\r' "$tmp"; sleep 0.8; }
 if script -q -F /dev/null true >/dev/null 2>&1; then feed | script -q -F "$tmp/out2" sh -c "$cmd" >/dev/null 2>&1 &
 else feed | script -q -f -c "$cmd" "$tmp/out2" >/dev/null 2>&1 & fi
@@ -40,4 +42,6 @@ sleep 2.6
 pkill -TERM -P $pid 2>/dev/null; sleep 0.3; kill $pid 2>/dev/null; wait 2>/dev/null
 want=$(printf '[Image #2] look [Image #3] /no/such.png\037%s/a.img2.png\037%s/a.img3.jpg' "$tmp" "$tmp")
 [ "$(cat "$tmp/a.in" 2>/dev/null)" = "$want" ] && [ -s "$tmp/a.img2.png" ] && [ ! -e "$tmp/a.img1.png" ] && [ "$(cat "$tmp/a.img3.jpg" 2>/dev/null)" = JPG ] && [ -s "$tmp/my shots/pic.JPG" ] || { echo "pane: FAILED (a pasted image was not sent with its line)"; exit 1; }
+# A sent line that names an image has its thumbnail under it, in the kitty graphics protocol.
+grep -q '_Ga=T,f=100,q=2,C=1,c=6,r=3,m=0;iVBOR' "$tmp/out2" || { echo "pane: FAILED (no thumbnail under a line that names an image)"; exit 1; }
 echo "pane: ok"

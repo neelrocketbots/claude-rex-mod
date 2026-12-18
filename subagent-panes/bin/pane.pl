@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # Pane view for one subagent: follows LOG in a scrolling area and keeps an
 # input line at the bottom; a line you enter is appended to INBOX.
-use strict; use warnings; use Encode qw(decode encode); use File::Copy ();
+use strict; use warnings; use Encode qw(decode encode); use File::Copy (); use MIME::Base64 ();
 my ($log, $inbox) = @ARGV;
 die "usage: pane.pl LOG INBOX\n" unless defined $inbox;
 $| = 1; binmode(STDOUT); binmode(STDIN);
@@ -18,12 +18,17 @@ my ($where, $foot) = ('', 0);   # the footer under the input line (directory, br
 my (%below, $sending);   # rows shown under each one-row group line still on screen; a typed message not yet in the log
 # Images pasted with Ctrl+V and not sent yet, by number (each a file beside the inbox), how many were pasted, and a word about the last paste.
 my %img; my ($imgn, $hint) = (0, '');
+# Thumbnails under a sent line that names images: drawn where the terminal takes the kitty graphics protocol (Rex, kitty, Ghostty),
+# not under tmux. SUBAGENT_PANES_IMAGES=on or off decides instead. %thumb: each image's PNG (base64), width and height, or 0; @made: the files made for it.
+my $gfx = (!defined $ENV{TMUX} and ((($ENV{TERM_PROGRAM} // '') =~ /^(?:rex|ghostty)$/i) or defined $ENV{KITTY_WINDOW_ID} or ($ENV{TERM} // '') =~ /kitty/)) ? 1 : 0;
+$gfx = $ENV{SUBAGENT_PANES_IMAGES} eq 'on' ? 1 : 0 if ($ENV{SUBAGENT_PANES_IMAGES} // '') =~ /^(?:on|off)$/;
+my (%thumb, @made);
 $SIG{WINCH} = sub { $resized = 1 };
 # What is drawn is gathered and written once a pass, as one synchronized update: the terminal never shows a row half drawn.
 my ($o, $lastin) = ('', '');
 sub out { $o .= $_[0] }
 sub flush { return if $o eq ''; print $tiny ? $o : "\e[?2026h$o\e[?2026l"; $o = '' }
-sub leave { unlink values %img; flush(); print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
+sub leave { unlink values %img, @made; flush(); print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
 $SIG{TERM} = $SIG{HUP} = \&leave;
 
 sub size { my $s = `stty size 2>/dev/null`; ($R, $C) = ($1, $2) if $s =~ /(\d+)\s+(\d+)/; $tiny = $R < 6 ? 1 : 0; $R = 6 if $R < 6; $C = 20 if $C < 20; $foot = ($tiny or $where eq '') ? 0 : $R >= 9 ? 2 : 1; $H = $R - 2 - ($tiny ? 0 : 1) - $foot }
@@ -84,7 +89,7 @@ sub input {
   $lastin = $rule . $line . $ft;
   out("\e[" . ($ir - 1) . ";1H$rule" . ($foot == 2 ? "\e[" . ($R - 1) . ";1H$rule" : '') . ($foot ? "\e[$R;1H\e[2K  $ft" : '') . "\e[$ir;1H\e[2K$line");
 }
-sub frame { size(); out("\e[r\e[H\e[2J\e[3J" . ($tiny ? '' : "\e[1;" . $H . "r")); ($used, $n, $res) = (0, 0, 0); ($last, $lastg, $lastin) = ('', undef, ''); %below = (); replay($_) for @seen; input() }
+sub frame { size(); out(($gfx ? "\e_Ga=d,d=A,q=2\e\\" : '') . "\e[r\e[H\e[2J\e[3J" . ($tiny ? '' : "\e[1;" . $H . "r")); ($used, $n, $res) = (0, 0, 0); ($last, $lastg, $lastin) = ('', undef, ''); %below = (); replay($_) for @seen; input() }
 # A group line: dim, with a failure count in red.
 sub gpaint { my ($l) = @_; $res = 0; return "\e[2m$1\e[0m\e[31m$2\e[0m" if $l =~ /^(.*?)( \xc2\xb7 \d+ failed)$/; return "\e[33m$l\e[0m" if $l eq '  (queued)'; "\e[2m$l\e[0m" }
 sub paint {
@@ -120,6 +125,45 @@ sub show {
   if ($used < $H) { out("\e[" . ($used + 1) . ";1H$out"); $used += $need; $used = $H if $used > $H }
   else { out("\e[" . $H . ";1H\n$out") }
 }
+# An image's thumbnail: on a Mac a small PNG made from it (whatever its kind), elsewhere the image itself when it is a small PNG.
+sub thumb {
+  my ($k) = @_;
+  return $thumb{$k} if exists $thumb{$k};
+  $thumb{$k} = 0;
+  return 0 unless $inbox =~ /^(.*)\.in$/s;
+  my $base = $1;
+  my ($src) = grep { -f } map { "$base.img$k.$_" } qw(png jpg jpeg gif webp);
+  return 0 unless defined $src;
+  my $png = $src;
+  if ($^O eq 'darwin') {
+    $png = "$base.img$k.thumb.png"; push @made, $png;
+    system('/bin/sh', '-c', '/usr/bin/sips -Z 320 -s format png "$1" --out "$2" >/dev/null 2>&1', 'sh', $src, $png) unless -s $png;
+  }
+  return 0 unless $png =~ /\.png$/ and -s $png and -s _ <= 1_500_000 and open(my $f, '<', $png);
+  binmode $f; my $d = do { local $/; <$f> }; close $f;
+  return 0 unless defined $d and length $d > 24 and substr($d, 0, 8) eq "\x89PNG\r\n\x1a\n";
+  my ($w, $h) = unpack('NN', substr($d, 16, 8));
+  return 0 unless $w and $h;
+  $thumb{$k} = [MIME::Base64::encode_base64($d, ''), $w, $h];
+}
+# Under a sent line, a thumbnail for each image it names: blank rows are taken as lines are, then the picture is put on them
+# (a cell is taken to be twice as tall as wide), so it scrolls away with the rest.
+sub thumbs {
+  my ($l) = @_;
+  return if $tiny or !$gfx or $H < 6;
+  my %done;
+  for my $k ($l =~ /\[Image #(\d+)\]/g) {
+    next if $done{$k}++;
+    my $t = thumb($k) or next;
+    my $r = $H >= 12 ? 6 : 3;
+    my $c = int($r * 2 * $t->[1] / $t->[2] + 0.5) || 1;
+    if ($c > $C - 4) { $c = $C - 4; $r = int($c * $t->[2] / $t->[1] / 2 + 0.5) || 1 }
+    show('') for 1 .. $r;
+    my ($b, $first, $seq) = ($t->[0], 1, '');
+    while (length $b) { my $part = substr($b, 0, 4096, ''); $seq .= "\e_G" . ($first ? "a=T,f=100,q=2,C=1,c=$c,r=$r," : '') . 'm=' . (length $b ? 1 : 0) . ";$part\e\\"; $first = 0 }
+    out("\e7\e[" . ($used - $r + 1) . ";3H$seq\e8");
+  }
+}
 # The task block: each line wrapped at the pane width behind a bar, the block cut to 8 display rows.
 sub wrap {
   my ($t, $w) = @_; my ($cur, $cw, @rows) = ('', 0);
@@ -143,7 +187,7 @@ sub block {
   show($_) for @rows;
 }
 # A saved line: a group line (marker, id, space, text) or a plain one.
-sub replay { my ($e) = @_; if (ref $e) { block(@$e) } elsif ($e =~ /^\x01(\S+) (.*)$/s) { show($2, $1) } else { show($e) } }
+sub replay { my ($e) = @_; if (ref $e) { block(@$e) } elsif ($e =~ /^\x01(\S+) (.*)$/s) { show($2, $1) } else { show($e); thumbs($e) if $e =~ /^> / } }
 # A group line: replaces the last line with its id, in place when that is the last one shown.
 sub group {
   my ($id, $text) = @_;
@@ -184,7 +228,7 @@ sub pull {
       next
     }
     if ($ln =~ /^\x01(\S+) (.*)$/s) { group($1, $2); next }
-    push @seen, $ln; shift @seen if @seen > 2000; show($ln);
+    push @seen, $ln; shift @seen if @seen > 2000; show($ln); thumbs($ln) if $ln =~ /^> /;
   }
   $flush->();
   return $got;
