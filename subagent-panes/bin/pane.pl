@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 # Pane view for one subagent: follows LOG in a scrolling area and keeps an
 # input line at the bottom; a line you enter is appended to INBOX.
-use strict; use warnings; use Encode qw(decode encode);
+use strict; use warnings; use Encode qw(decode encode); use File::Copy ();
 my ($log, $inbox) = @ARGV;
 die "usage: pane.pl LOG INBOX\n" unless defined $inbox;
 $| = 1; binmode(STDOUT); binmode(STDIN);
@@ -215,6 +215,25 @@ sub paste {
   if (clip($path)) { $imgn++; chmod 0600, $path; $img{$imgn} = $path; $buf .= ($buf =~ /(?:^|\s)$/ ? '' : ' ') . "[Image #$imgn] " }
   else { $hint = 'no image on the clipboard' }
 }
+# An image file's path in the line (what a terminal pastes for a copied or dropped image) becomes a mark as well: the
+# file is copied beside the inbox, so it is there for as long as the pane is, whatever becomes of the original.
+sub mark {
+  my ($raw, $base) = @_;
+  my $p = $raw;
+  if ($p =~ /^'(.*)'$/s or $p =~ /^"(.*)"$/s) { $p = $1 } else { $p =~ s/\\(.)/$1/g }
+  $p =~ s/^~\//$ENV{HOME}\// if defined $ENV{HOME};
+  return $raw unless $p =~ m{^/} and $p =~ /\.(png|jpe?g|gif|webp)$/i;
+  my $to = "$base.img" . ($imgn + 1) . '.' . lc $1;
+  return $raw unless -f $p and -s _ and -s _ <= 20 * 1024 * 1024 and File::Copy::copy($p, $to);
+  $imgn++; chmod 0600, $to; $img{$imgn} = $to;
+  "[Image #$imgn]";
+}
+sub marks {
+  return unless $state eq 'live' and $inbox =~ /^(.*)\.in$/s;
+  my $base = $1;
+  $buf =~ s{(?<!\S)('[^']+'|"[^"]+"|(?:\\.|[^\s\\'"])+)(?!\S)}{mark($1, $base)}ge;
+  $buf .= ' ' if $buf =~ /\[Image #\d+\]$/;
+}
 sub key {
   my ($bytes) = @_;
   $hint = '';
@@ -222,6 +241,7 @@ sub key {
     if ($bytes =~ s/^\e\[[0-9;?]*[ -\/]*[@-~]// or $bytes =~ s/^\eO.// or $bytes =~ s/^\e//) { next }
     my $c = substr($bytes, 0, 1, ''); my $o = ord($c);
     if ($c eq "\r" or $c eq "\n") {
+      marks();
       (my $t = $buf) =~ s/^\s+|\s+$//g; $buf = '';
       # The images still named in the line go with it (a unit separator before each path); the others are dropped.
       my $with = '';
@@ -236,6 +256,7 @@ sub key {
     elsif ($o == 0x09) { $buf .= ' ' }
     elsif ($o >= 0x20) { $buf .= $c if $state eq 'live' and $o != 0x7f }
   }
+  marks();
 }
 while (1) {
   if ($resized) { $resized = 0; frame() }
