@@ -30,7 +30,7 @@ Only Rex has been run for real. tmux and iTerm2 have run against fakes, and tmux
 
 ## What a pane shows
 
-The same view Claude Code gives of a subagent: the task, its replies, and between them one dim line summing up its tool calls. A row above the input line shows run time and tokens, and turns into `Done in ...` at the end.
+The same view Claude Code gives of a subagent: the task, its replies, and between them one dim line summing up its tool calls. A row above the input line shows run time and tokens, and turns into `Done in ...` at the end. A row under it shows where the subagent works, as a statusline would: the directory (a worktree's is written from the session's), the git branch, how many files changed and the commits ahead of and behind its upstream, in colour. It is checked every 5 seconds.
 
 ```
 Inspect coupon.js

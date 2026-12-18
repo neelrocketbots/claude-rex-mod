@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the viewer (bin/pane.pl) under a pty 45 columns wide and feeds it a group line that
 # grows past the width, then a typed message whose (queued) line turns into (read) further up.
-# The viewer may clear the screen once, at its start: a clear for each update is the flicker
+# A footer (branch and directory) arrives once and then changes. The viewer may clear the screen
+# at its start and once more when the footer takes its row: a clear for each update is the flicker
 # this guards against. Exits 1 on a failure.
 cd "$(dirname "$0")/.." || exit 1
 command -v perl >/dev/null 2>&1 && command -v script >/dev/null 2>&1 || { echo "pane: skipped (needs perl and script)"; exit 0; }
@@ -13,17 +14,17 @@ if script -q -F /dev/null true >/dev/null 2>&1; then script -q -F "$tmp/out" sh 
 else script -q -f -c "$cmd" "$tmp/out" </dev/null >/dev/null 2>&1 & fi
 pid=$!
 sleep 0.5
-printf 'Inspect coupon.js\nhaiku-5-5\n\n\xe2\x94\x83 Count the lines.\n\n' >> "$log"
+printf 'Inspect coupon.js\nhaiku-5-5\n\n\xe2\x94\x83 Count the lines.\n\n\002where .worktrees/coupon-fix-with-a-long-name-that-loses-its-start  \xe2\x8e\x87 main\n' >> "$log"
 for text in 'Ran 1 shell command' 'Ran 2 shell commands, read 2 files, searched for 1 pattern' \
   'Ran 2 shell commands, read 3 files, searched for 1 pattern' 'Ran 2 shell commands, read 4 files, searched for 2 patterns' 'Ran 3 shell commands'; do
   printf '\001g1   %s\n' "$text" >> "$log"; sleep 0.3
 done
 printf '\n> stop after this file\n\001m1   (queued)\n\n\xe2\x8f\xba Still working.\n' >> "$log"; sleep 0.3
-printf '\001m1   (read)\nEND\n' >> "$log"; sleep 0.4
+printf '\002where .worktrees/coupon  \xe2\x8e\x87 main \xc2\xb12\n\001m1   (read)\nEND\n' >> "$log"; sleep 0.4
 pkill -TERM -P $pid 2>/dev/null; sleep 0.3; kill $pid 2>/dev/null; wait 2>/dev/null
 clears=$(perl -0777 -ne 'my $n = () = /\e\[2J/g; print $n' "$tmp/out")
-grep -q 'read 4 files' "$tmp/out" && grep -q END "$tmp/out" && grep -q '(queued)' "$tmp/out" && grep -q '(read)' "$tmp/out" || { echo "pane: FAILED (the viewer did not show the log)"; exit 1; }
-[ "$clears" = 1 ] || { echo "pane: FAILED ($clears screen clears, expected 1)"; exit 1; }
+grep -q 'read 4 files' "$tmp/out" && grep -q END "$tmp/out" && grep -q '(queued)' "$tmp/out" && grep -q '(read)' "$tmp/out" && grep -q '\.worktrees/coupon.*main.*33m[^a-z]*2' "$tmp/out" && grep -q 'loses-its-start' "$tmp/out" && ! grep -q 'coupon-fix-with' "$tmp/out" || { echo "pane: FAILED (the viewer did not show the log)"; exit 1; }
+[ "$clears" = 2 ] || { echo "pane: FAILED ($clears screen clears, expected 2)"; exit 1; }
 # Every update is written whole, as one synchronized update, so no row is seen half drawn.
 loose=$(perl -0777 -ne 's/\e\[\?2026h.*?\e\[\?2026l//gs; s/\e\[r\e\[\d+;1H\e\[2K\z//; s/\^D\x08\x08//g; print length($_)' "$tmp/out")
 [ "$loose" = 0 ] || { echo "pane: FAILED ($loose bytes drawn outside a synchronized update)"; exit 1; }

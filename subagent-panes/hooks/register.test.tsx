@@ -1,5 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { whereText } from './register'
+
 type Mode = { moveFails?: boolean; hangOn?: string; noRoot?: boolean; cwd?: string; broken?: boolean; gone?: boolean; throws?: boolean | 'append'; hang?: boolean; sent?: unknown; tmuxPanes?: string }
 
 // A world beneath the mod: the environment, a Rex that keeps the window's layout, a tmux and
@@ -38,6 +40,11 @@ const world = (
     stepOutput: undefined as undefined | number,
     // how many of the next Rex size calls are refused before they run
     sizeRefusals: 0,
+    // each log's footer as last sent (kept apart from the log, so the log reads as the pane's lines), and every one sent
+    where: new Map<string, string>(),
+    wheres: [] as string[],
+    // what git status answers: its output, or 'fail' for a folder that is no repository
+    git: '' as string,
     // the session's agents as $.agent.list() answers them
     agents: [] as Array<Record<string, unknown>>,
   }
@@ -111,9 +118,14 @@ const world = (
     if (argv[0] === '/bin/rm') for (const path of argv.slice(2)) seen.logs.delete(path)
     if (argv[0] === '/bin/sh' && argv[2]?.startsWith('cat')) {
       const path = String(argv.at(-1))
-      seen.logs.set(path, (seen.logs.get(path) ?? '') + (e.init?.stdin ?? ''))
+      const text = String(e.init?.stdin ?? '')
+      if (text.startsWith('\x02where ')) {
+        seen.where.set(path, text.slice(7, -1))
+        seen.wheres.push(text.slice(7, -1))
+      } else seen.logs.set(path, (seen.logs.get(path) ?? '') + text)
     }
     const ok = (stdout = '') => ({ value: { exitCode: 0, stdout, stderr: '' } })
+    if (argv[0] === 'git') return seen.git === 'fail' ? { value: { exitCode: 128, stdout: '', stderr: 'not a git repository' } } : ok(seen.git)
     if (argv[0] === 'tmux') {
       if (mode.broken) return { value: { exitCode: 1, stdout: '', stderr: 'no server' } }
 
@@ -2206,4 +2218,55 @@ test('a session pane no Rex window draws is named so in why.txt', async ($, on) 
   await settle()
 
   expect(seen.logs.get(WHY)).toContain('session pane 80x24, not drawn by any Rex window')
+})
+
+test('the footer is the directory, then the branch, its changes and the commits ahead and behind', () => {
+  const dirs = { root: '/work/proj', home: '/home/u' }
+  const status = '# branch.oid 0123456789abcdef\n# branch.head fix/login\n# branch.upstream origin/fix/login\n# branch.ab +1 -2\n1 .M N... 100644 100644 100644 a b src/a.ts\n? notes.txt\n'
+
+  expect(whereText('/work/proj/.worktrees/login', status, dirs)).toBe('.worktrees/login  ⎇ fix/login ±2 ↑1 ↓2')
+  // a clean branch level with its upstream; the session's own directory is written from HOME
+  expect(whereText('/home/u/Dev/proj', '# branch.oid 0123456789abcdef\n# branch.head main\n# branch.ab +0 -0\n', { root: '/home/u/Dev/proj', home: '/home/u' })).toBe('~/Dev/proj  ⎇ main')
+  // a detached head is its short hash
+  expect(whereText('/work/proj', '# branch.oid 0123456789abcdef\n# branch.head (detached)\n', dirs)).toBe('/work/proj  ⎇ 0123456')
+  // no repository: the directory alone
+  expect(whereText('/home/u', '', dirs)).toBe('~')
+})
+
+test('the footer is sent at the first poll from the directory the engine lists, and again only when it changes', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.git = '# branch.oid 0123456789abcdef\n# branch.head fix/login\n'
+  seen.agents = [{ id: 'a1', cwd: '/work/proj/.worktrees/login' }]
+  await spawn($, 'one')
+
+  await clock.advance(1000)
+  await settle()
+  expect(seen.where.get(LOG)).toBe('.worktrees/login  ⎇ fix/login')
+  expect(seen.runs.filter(argv => argv[0] === 'git').at(-1)).toEqual(['git', '--no-optional-locks', '-C', '/work/proj/.worktrees/login', 'status', '--porcelain=v2', '--branch'])
+  // the same answer is not sent twice
+  await clock.advance(5000)
+  await settle()
+  expect(seen.wheres.length).toBe(1)
+  seen.git += '1 .M N... 100644 100644 100644 a b src/a.ts\n'
+  await clock.advance(5000)
+  await settle()
+  expect(seen.where.get(LOG)).toBe('.worktrees/login  ⎇ fix/login ±1')
+  // a finished agent's footer stays as it was
+  await report($, 'a1', 'completed')
+  seen.git = '# branch.head main\n'
+  await clock.advance(5000)
+  await settle()
+  expect(seen.wheres.length).toBe(2)
+})
+
+test('an agent the engine does not list, in a folder that is no repository, shows the session directory alone', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  seen.git = 'fail'
+  await spawn($, 'one')
+
+  await clock.advance(1000)
+  await settle()
+  expect(seen.where.get(LOG)).toBe('/work/proj')
 })
