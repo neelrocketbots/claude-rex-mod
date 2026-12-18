@@ -2270,3 +2270,25 @@ test('an agent the engine does not list, in a folder that is no repository, show
   await settle()
   expect(seen.where.get(LOG)).toBe('/work/proj')
 })
+
+test('an image pasted in a pane is sent as its file, shown as its mark, and removed with the pane', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, REX)
+  await spawn($, 'one')
+  const png = DIR + 'a1.img1.png'
+  // a path that is not the pane's own image, and an image whose mark was deleted, are left out
+  seen.inboxes.set(INBOX, '[Image #1] what is wrong here\x1f' + png + '\x1f/etc/passwd\x1f' + DIR + 'a1.img2.png\n')
+
+  await clock.advance(1000)
+  await settle()
+  expect(seen.sent.map(s => s.text)).toEqual(['[Image #1] what is wrong here\n\n[Image #1] is the file ' + png + ' (open it with the Read tool to see it)'])
+  expect(seen.logs.get(LOG)).toBe('one\nhaiku-5-5\n\n> [Image #1] what is wrong here\n\x01m1   (queued)\n')
+  // read when the agent is handed the whole message
+  await handed($, 'a1', 'The coordinator sent a message while you were working:\n' + seen.sent[0]!.text, 'attachment')
+  await settle()
+  expect(seen.logs.get(LOG)).toContain('\x01m1   (read)\n')
+  await report($, 'a1', 'completed')
+  await clock.advance(20000)
+  await settle()
+  expect(seen.runs.filter(argv => argv[0] === '/bin/rm').at(-1)).toEqual(['/bin/rm', '-f', LOG, INBOX, png])
+})

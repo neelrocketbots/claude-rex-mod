@@ -15,9 +15,9 @@ const PANE_COMMAND =
 // Opening one pane (not counting its wait in the queue) is given up after this.
 const OPEN_LIMIT_MS = 5000
 const SEND_LIMIT_MS = 3000
-// Removes the log and inbox files in the session's folder that no tracked pane owns.
+// Removes the log and inbox files, and the pasted images, in the session's folder that no tracked pane owns.
 const LEFTOVERS =
-  'cd "$1" 2>/dev/null || exit 0; shift; for f in *.log *.in; do [ -e "$f" ] || continue; k=0; for n in "$@"; do [ "$f" = "$n" ] && k=1; done; [ $k = 0 ] && rm -f "$f"; done; exit 0'
+  'cd "$1" 2>/dev/null || exit 0; shift; for f in *.log *.in *.png; do [ -e "$f" ] || continue; k=0; for n in "$@"; do [ "$f" = "$n" ] && k=1; done; [ $k = 0 ] && rm -f "$f"; done; exit 0'
 const MAX_LINE = 240
 const MAX_REPLY_LINES = 12
 const MAX_REPLY_CHARS = 1200
@@ -69,6 +69,8 @@ type Pane = {
   // Messages typed in the pane that the agent has not read yet, oldest first, and how many were typed.
   queued: Typed[]
   typed: number
+  // The images pasted in the pane and handed to the agent: files beside the inbox, removed with it.
+  images: string[]
   // The footer last sent to the viewer (branch, changes, directory); undefined until the first.
   where?: string
 }
@@ -88,6 +90,8 @@ const MAX_PROMPT_LINES = 40
 // Markers the viewer reads: a group line (id after it) replaces its last version; a status line is never scrolled.
 const GROUP = '\x01'
 const STATUS = '\x02'
+// In an inbox line, before the path of each image pasted with it.
+const IMAGE = '\x1f'
 const MAX_RESULT_LINES = 3
 // What a call carries beside the tool's own arguments.
 const ENVELOPE = new Set(['tool', 'tool_use_id', 'agentId', 'parentAgentId', 'consent'])
@@ -424,7 +428,7 @@ const pull = async ($: EngineInterface, agentId: string) => {
 
 // Through the agent's chain, so a line being appended cannot recreate the log after it.
 const removeFiles = async ($: EngineInterface, pane: Pane) => {
-  await enqueue(pane.id, () => sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox]).catch(() => undefined))
+  await enqueue(pane.id, () => sysOf($).run(['/bin/rm', '-f', pane.log, pane.inbox, ...pane.images]).catch(() => undefined))
 }
 
 // A wait that never holds longer than ms: the answer, or nothing.
@@ -461,17 +465,26 @@ const poll = async ($: EngineInterface) => {
       const lines = text.split('\n').slice(0, -1)
       const fresh = lines.slice(pane.handled)
       pane.handled = lines.length
-      for (const typed of fresh) {
+      for (const line of fresh) {
+        // The viewer puts each pasted image's file after the text, a unit separator before each.
+        const [typed = '', ...files] = line.split(IMAGE)
         if (typed.trim() === '') continue
+        // Only the pane's own image files count, each named by the mark the line still carries.
+        const images = files
+          .map(path => ({ path, n: new RegExp('^' + escape(pane.inbox.slice(0, -3)) + '\\.img(\\d+)\\.png$').exec(path)?.[1] }))
+          .filter(image => image.n !== undefined && typed.includes('[Image #' + image.n + ']'))
+        pane.images.push(...images.map(image => image.path))
         if (pane.status !== undefined) {
           await append($, agentId, '\n> ' + typed + '\n  (not delivered: the subagent had finished)')
           continue
         }
+        // A message is plain text: an image goes as its file, which the agent opens itself.
+        const text = typed + (images.length ? '\n\n' + images.map(image => '[Image #' + image.n + '] is the file ' + image.path + ' (open it with the Read tool to see it)').join('\n') : '')
         // Delivered means queued for the agent, not read: the message waits from before the send,
         // so a read that comes at once is not missed, and its line says which of the two it is.
-        const entry: Typed = { id: 'm' + ++pane.typed, text: typed.trim() }
+        const entry: Typed = { id: 'm' + ++pane.typed, text: text.trim() }
         pane.queued.push(entry)
-        const sent = await within($, SEND_LIMIT_MS, $.session.send({ to: { agentId }, text: typed }).catch(() => undefined))
+        const sent = await within($, SEND_LIMIT_MS, $.session.send({ to: { agentId }, text }).catch(() => undefined))
         if (!sent?.isDelivered) {
           const at = pane.queued.indexOf(entry)
           if (at >= 0) pane.queued.splice(at, 1)
@@ -536,7 +549,7 @@ const track = async ($: EngineInterface, input: { agentId: string; title: string
   await $.fs.write(log, title + '\n' + oneLine(short(input.model)) + '\n' + promptBlock(input.prompt, { root, home }))
   const agent: Pane = {
     id: input.agentId, title, terminal, spawnedAt: input.spawnedAt, log, inbox, handled: 0,
-    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after, notes, queued: [], typed: 0,
+    root, home, lastText: '', tail: '', running: 0, groups: 0, tokens: 0, out: 0, name: input.name, spawn: input, after: input.after, notes, queued: [], typed: 0, images: [],
   }
   held.set(input.agentId, agent)
   try {

@@ -6,7 +6,7 @@ my ($log, $inbox) = @ARGV;
 die "usage: pane.pl LOG INBOX\n" unless defined $inbox;
 $| = 1; binmode(STDOUT); binmode(STDIN);
 my $tty = -t STDIN;
-system('stty', '-echo', '-icanon', '-isig', 'min', '0', 'time', '0') if $tty;
+system('stty', '-echo', '-icanon', '-isig', '-iexten', 'min', '0', 'time', '0') if $tty;   # -iexten: Ctrl+V reaches the viewer
 my ($R, $C, $tiny, $H) = (24, 80, 0, 20);   # $H: rows of the scrolling area
 my ($lastg, $lastneed, $name) = (undef, 0, defined $ARGV[2] ? $ARGV[2] : '');
 $name =~ s/[\x00-\x1f\x7f]//g; ($name) = $name =~ /^(\S*)/; { my $u = decode('UTF-8', $name, Encode::FB_DEFAULT); $name = encode('UTF-8', substr($u, 0, 30)) }
@@ -16,12 +16,14 @@ my ($buf, $state, $resized, $used, $n, $res) = ('', 'live', 1, 0, 0, 0);   # sta
 my ($fh, $part, @seen) = (undef, '');
 my ($where, $foot) = ('', 0);   # the footer under the input line (directory, branch, changes), and its rows once there is one: itself, and a rule above it where the pane has the height
 my (%below, $sending);   # rows shown under each one-row group line still on screen; a typed message not yet in the log
+# Images pasted with Ctrl+V and not sent yet, by number (each a file beside the inbox), how many were pasted, and a word about the last paste.
+my %img; my ($imgn, $hint) = (0, '');
 $SIG{WINCH} = sub { $resized = 1 };
 # What is drawn is gathered and written once a pass, as one synchronized update: the terminal never shows a row half drawn.
 my ($o, $lastin) = ('', '');
 sub out { $o .= $_[0] }
 sub flush { return if $o eq ''; print $tiny ? $o : "\e[?2026h$o\e[?2026l"; $o = '' }
-sub leave { flush(); print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
+sub leave { unlink values %img; flush(); print "\e[r\e[$R;1H\e[2K"; system('stty', 'sane') if $tty; exit 0 }
 $SIG{TERM} = $SIG{HUP} = \&leave;
 
 sub size { my $s = `stty size 2>/dev/null`; ($R, $C) = ($1, $2) if $s =~ /(\d+)\s+(\d+)/; $tiny = $R < 6 ? 1 : 0; $R = 6 if $R < 6; $C = 20 if $C < 20; $foot = ($tiny or $where eq '') ? 0 : $R >= 9 ? 2 : 1; $H = $R - 2 - ($tiny ? 0 : 1) - $foot }
@@ -75,7 +77,7 @@ sub input {
   my $rule = "\e[2m" . ("\xe2\x94\x80" x $C) . "\e[0m";
   my $line;
   if ($state ne 'live') { $line = "\e[2m" . ($state eq 'done' ? 'finished' : 'session ended') . " \xc2\xb7 close this pane when you have read it\e[0m" }
-  elsif ($buf eq '') { $line = "\e[36m\xe2\x80\xba\e[0m \e[2m" . ($sending ? "sending\xe2\x80\xa6" : $ask) . "\e[0m\e[" . $ir . ";3H" }
+  elsif ($buf eq '') { $line = "\e[36m\xe2\x80\xba\e[0m \e[2m" . ($hint ne '' ? $hint : $sending ? "sending\xe2\x80\xa6" : $ask) . "\e[0m\e[" . $ir . ";3H" }
   else { my $t = decode('UTF-8', $buf, Encode::FB_DEFAULT); $t = substr($t, -($C - 3)) if length($t) > $C - 3; $line = "\e[36m\xe2\x80\xba\e[0m " . encode('UTF-8', $t) }
   # Drawn again only when it has changed.
   return if $lastin eq $rule . $line . $ft;
@@ -187,19 +189,52 @@ sub pull {
   $flush->();
   return $got;
 }
+# Writes the clipboard's image to a file as PNG: true when there was one. SUBAGENT_PANES_PASTE names a command to do it
+# instead (the path is its argument); else AppleScript on a Mac, wl-paste or xclip elsewhere.
+sub clip {
+  my ($path) = @_;
+  my $own = $ENV{SUBAGENT_PANES_PASTE};
+  if (defined $own and $own ne '') { system('/bin/sh', '-c', $own . ' "$1" >/dev/null 2>&1', 'sh', $path) }
+  elsif ($^O eq 'darwin') {
+    # PNG as it is; a TIFF (what some apps copy) is converted.
+    for my $kind (['PNGf', $path], ['TIFF', "$path.tiff"]) {
+      system('/bin/sh', '-c', 'exec /usr/bin/osascript -e "on run argv" -e "set d to the clipboard as ' . "\xc2\xab" . 'class $1' . "\xc2\xbb" . '" -e "set f to open for access POSIX file (item 1 of argv) with write permission" -e "set eof f to 0" -e "write d to f" -e "close access f" -e "end run" "$2" >/dev/null 2>&1', 'sh', $kind->[0], $kind->[1]);
+      last if -s $path;
+      if (-s "$path.tiff") { system('/bin/sh', '-c', '/usr/bin/sips -s format png "$1" --out "$2" >/dev/null 2>&1', 'sh', "$path.tiff", $path) }
+      unlink "$path.tiff";
+    }
+  }
+  else { system('/bin/sh', '-c', '{ wl-paste -t image/png || xclip -selection clipboard -t image/png -o; } > "$1" 2>/dev/null', 'sh', $path) }
+  return 1 if -s $path;
+  unlink $path; 0;
+}
+# Ctrl+V: the clipboard's image becomes a file beside the inbox and [Image #N] in the line; the mod hands the file to the subagent.
+sub paste {
+  return unless $state eq 'live' and $inbox =~ /^(.*)\.in$/s;
+  my $path = "$1.img" . ($imgn + 1) . '.png';
+  if (clip($path)) { $imgn++; chmod 0600, $path; $img{$imgn} = $path; $buf .= ($buf =~ /(?:^|\s)$/ ? '' : ' ') . "[Image #$imgn] " }
+  else { $hint = 'no image on the clipboard' }
+}
 sub key {
   my ($bytes) = @_;
+  $hint = '';
   while (length $bytes) {
     if ($bytes =~ s/^\e\[[0-9;?]*[ -\/]*[@-~]// or $bytes =~ s/^\eO.// or $bytes =~ s/^\e//) { next }
     my $c = substr($bytes, 0, 1, ''); my $o = ord($c);
     if ($c eq "\r" or $c eq "\n") {
       (my $t = $buf) =~ s/^\s+|\s+$//g; $buf = '';
-      if ($t ne '' and $state eq 'live') { if (open(my $in, '>>', $inbox)) { print $in "$t\n"; close $in; $sending = 1 } }
+      # The images still named in the line go with it (a unit separator before each path); the others are dropped.
+      my $with = '';
+      for my $k (sort { $a <=> $b } keys %img) { if (index($t, "[Image #$k]") >= 0) { $with .= "\x1f$img{$k}" } else { unlink $img{$k} } }
+      %img = ();
+      if ($t ne '' and $state eq 'live') { if (open(my $in, '>>', $inbox)) { print $in "$t$with\n"; close $in; $sending = 1 } }
     }
-    elsif ($o == 0x7f or $o == 0x08) { $buf =~ s/[\x00-\x7f\xc0-\xff][\x80-\xbf]*$// }
+    elsif ($o == 0x16) { paste() }
+    # An image's mark goes whole.
+    elsif ($o == 0x7f or $o == 0x08) { $buf =~ s/\[Image #\d+\] ?$// or $buf =~ s/[\x00-\x7f\xc0-\xff][\x80-\xbf]*$// }
     elsif ($o == 0x15) { $buf = '' }
     elsif ($o == 0x09) { $buf .= ' ' }
-    elsif ($o >= 0x20) { $buf .= $c if $state eq 'live' }
+    elsif ($o >= 0x20) { $buf .= $c if $state eq 'live' and $o != 0x7f }
   }
 }
 while (1) {
